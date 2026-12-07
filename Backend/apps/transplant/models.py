@@ -234,6 +234,14 @@ class CaseDonor(models.Model):
                     'Only one donor per case can be approved for surgery.'
                 ),
             ),
+            # A living donor can participate in only one transplant case.
+            models.UniqueConstraint(
+                fields=['donor'],
+                name='transplant_casedonor_donor_one_case',
+                violation_error_message=(
+                    'This donor is already assigned to a transplant case.'
+                ),
+            ),
             # A donor cannot be the same person as the recipient (via model clean).
         ]
         indexes = [
@@ -255,6 +263,21 @@ class CaseDonor(models.Model):
             if self.donor_id == recipient_id:
                 raise ValidationError({
                     'donor': 'The donor and the recipient must be different people.',
+                })
+
+            if CaseDonor.objects.filter(donor_id=self.donor_id).exclude(
+                case_id=self.case_id,
+            ).exists():
+                raise ValidationError({
+                    'donor': 'This donor is already assigned to another transplant case.',
+                })
+
+            if Surgery.objects.filter(
+                case_donor__donor_id=self.donor_id,
+                status=Surgery.Status.COMPLETED,
+            ).exists():
+                raise ValidationError({
+                    'donor': 'This donor has already donated and cannot be selected again.',
                 })
 
     def calculate_abo(self):

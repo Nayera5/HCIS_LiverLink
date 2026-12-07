@@ -71,6 +71,7 @@ STAFF_CAPABILITIES = {
     # Transplant (modules 11-12): case management, committee, surgery and follow-up.
     'transplant.view': CLINICAL_READERS,
     'transplant.manage': frozenset({T.TRANSPLANT_COORDINATOR, T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'transplant.manage_donors': frozenset({T.TRANSPLANT_COORDINATOR}),
     'transplant.refer': frozenset({T.HEPATOLOGIST}),
     'transplant.committee_decide': frozenset({T.HEPATOLOGIST}),
     'transplant.record_surgery': frozenset({T.TRANSPLANT_SURGEON}),

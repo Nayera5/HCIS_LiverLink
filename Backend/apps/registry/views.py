@@ -77,6 +77,16 @@ class PatientListCreateView(generics.ListCreateAPIView):
     def get_queryset(self):
         qs = patients_visible_to(self.request.user, Patient.objects.all())
         params = self.request.query_params
+
+        if params.get('eligible_donor') == 'true':
+            from apps.transplant.models import CaseDonor, Surgery
+
+            assigned_donor_ids = CaseDonor.objects.values_list('donor_id', flat=True)
+            completed_donation_ids = Surgery.objects.filter(
+                status=Surgery.Status.COMPLETED,
+            ).values_list('case_donor__donor_id', flat=True)
+            qs = qs.exclude(pk__in=assigned_donor_ids).exclude(pk__in=completed_donation_ids)
+
         if search := params.get('search', '').strip():
             qs = search_patients(qs, search)
         if (category := params.get('category')) in Patient.Category.values:

@@ -50,7 +50,7 @@ class RBACUnitTests(TestCase):
                                    'prescriptions.view', 'treatment_plans.view', 'emr.view',
                                    'appointments.view', 'appointments.book_any', 'appointments.check_in',
                                    'reports.patients', 'reports.transplant', 'services.view',
-                                   'transplant.manage', 'transplant.manage_followup', 'transplant.view',
+                                   'transplant.manage', 'transplant.manage_donors', 'transplant.manage_followup', 'transplant.view',
                                    'transplant.view_followup', 'imaging.view', 'imaging.coordinate'},
         T.HEPATOLOGIST: {'patients.view', 'patients.change_category', 'donor_applications.view',
                          'consents.record', 'consents.view', 'labs.view', 'labs.order',

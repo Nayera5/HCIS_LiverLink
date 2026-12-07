@@ -2,6 +2,7 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -20,7 +21,7 @@ from .models import (
 )
 from .permissions import (
     CanCommitteeDecide, CanManageFollowUp, CanManageTransplant,
-    CanRecordSurgery, CanReferTransplant, CanViewFollowUp, CanViewTransplant,
+    CanManageTransplantDonors, CanRecordSurgery, CanReferTransplant, CanViewFollowUp, CanViewTransplant,
     CanViewOwnFollowUp,
 )
 from .serializers import (
@@ -116,6 +117,11 @@ class TransplantCaseListCreateView(generics.ListCreateAPIView):
         return [IsAuthenticated(), CanViewTransplant()]
 
     def get_queryset(self):
+        TransplantCase.objects.filter(
+            status=TransplantCase.Status.REFERRED,
+            coordinator__isnull=False,
+        ).update(status=TransplantCase.Status.UNDER_EVALUATION)
+
         qs = TransplantCase.objects.select_related(
             'recipient', 'referred_by__user', 'coordinator__user',
         ).prefetch_related('case_donors', 'checklist_items')
@@ -167,11 +173,17 @@ class TransplantCaseDetailView(PositiveIdMixin, generics.RetrieveAPIView):
 
     permission_classes = [IsAuthenticated, CanViewTransplant]
     serializer_class = TransplantCaseDetailSerializer
-    queryset = TransplantCase.objects.select_related(
-        'recipient', 'referred_by__user', 'coordinator__user',
-    ).prefetch_related(
-        'case_donors__donor', 'checklist_items',
-    )
+
+    def get_queryset(self):
+        TransplantCase.objects.filter(
+            status=TransplantCase.Status.REFERRED,
+            coordinator__isnull=False,
+        ).update(status=TransplantCase.Status.UNDER_EVALUATION)
+        return TransplantCase.objects.select_related(
+            'recipient', 'referred_by__user', 'coordinator__user',
+        ).prefetch_related(
+            'case_donors__donor', 'checklist_items',
+        )
 
 
 class TransplantCaseStatusView(PositiveIdMixin, generics.GenericAPIView):
@@ -189,6 +201,41 @@ class TransplantCaseStatusView(PositiveIdMixin, generics.GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         new_status = serializer.validated_data['status']
+
+        staff = _staff(request)
+        if staff is None:
+            raise DRFValidationError({'status': 'A staff profile is required.'})
+
+        is_assigned_coordinator = (
+            staff.job_title == Staff.JobTitle.TRANSPLANT_COORDINATOR
+            and case.coordinator_id == staff.pk
+        )
+
+        if new_status == TransplantCase.Status.UNDER_EVALUATION:
+            raise DRFValidationError({
+                'status': 'Under evaluation is assigned automatically when a coordinator is assigned to the case.'
+            })
+
+        if new_status in (
+            TransplantCase.Status.CLOSED,
+            TransplantCase.Status.FOLLOW_UP,
+        ):
+            if not is_assigned_coordinator:
+                raise DRFValidationError({
+                    'status': 'Only the coordinator assigned to this case can close it or move it to follow-up.'
+                })
+            if new_status == TransplantCase.Status.FOLLOW_UP:
+                if case.status != TransplantCase.Status.TRANSPLANTED:
+                    raise DRFValidationError({
+                        'status': 'The case must be transplanted before it can enter follow-up.'
+                    })
+
+        if new_status == TransplantCase.Status.COMMITTEE_REVIEW:
+            if not is_assigned_coordinator:
+                raise DRFValidationError({
+                    'status': 'Only the coordinator assigned to this case can move it to committee review.'
+                })
+
         try:
             case.transition_to(new_status)
         except DjangoValidationError as exc:
@@ -241,6 +288,16 @@ class TransplantCaseUpdateView(PositiveIdMixin, generics.UpdateAPIView):
                 case.coordinator = coordinator
             if case.coordinator_id != previous_coordinator_id:
                 case.save(update_fields=['coordinator_id', 'updated_at'])
+                if (
+                    case.status == TransplantCase.Status.REFERRED
+                    and case.coordinator_id is not None
+                ):
+                    try:
+                        case.transition_to(TransplantCase.Status.UNDER_EVALUATION)
+                    except DjangoValidationError as exc:
+                        raise DRFValidationError(
+                            exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+                        )
                 audit(
                     request, AuditLog.Action.UPDATE, ENTITY,
                     entity_id=case.pk, patient=case.recipient,
@@ -257,8 +314,13 @@ class CaseDonorListCreateView(PositiveIdMixin, generics.ListCreateAPIView):
     POST /api/transplant/cases/<case_pk>/donors/
     """
 
-    permission_classes = [IsAuthenticated, CanManageTransplant]
+    permission_classes = [IsAuthenticated, CanManageTransplantDonors]
     serializer_class = CaseDonorSerializer
+
+    def get_permissions(self):
+        if self.request.method == 'POST':
+            return [IsAuthenticated(), CanManageTransplantDonors()]
+        return [IsAuthenticated(), CanViewTransplant()]
 
     def get_queryset(self):
         return CaseDonor.objects.filter(
@@ -297,7 +359,7 @@ class CaseDonorDetailView(PositiveIdMixin, generics.RetrieveAPIView):
 class CaseDonorStatusView(PositiveIdMixin, generics.GenericAPIView):
     """POST /api/transplant/donors/<id>/status/  {status: "approved"}"""
 
-    permission_classes = [IsAuthenticated, CanManageTransplant]
+    permission_classes = [IsAuthenticated, CanManageTransplantDonors]
     serializer_class = CaseDonorStatusSerializer
     queryset = CaseDonor.objects.all()
 
@@ -585,6 +647,14 @@ class SurgeryTeamMemberDeleteView(PositiveIdMixin, generics.DestroyAPIView):
     queryset = SurgeryTeamMember.objects.all()
 
     def perform_destroy(self, instance):
+        if instance.surgery.status in ('completed', 'cancelled'):
+            raise DRFValidationError({
+                'detail': 'Surgical team members cannot be removed after the surgery is completed or cancelled.'
+            })
+        if instance.staff_id == instance.surgery.lead_surgeon_id:
+            raise DRFValidationError({
+                'detail': 'The lead surgeon cannot be removed from the surgical team.'
+            })
         audit(
             self.request, AuditLog.Action.DELETE, 'transplant.surgeryteammember',
             entity_id=instance.pk, patient=instance.surgery.case.recipient,

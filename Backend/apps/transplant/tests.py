@@ -611,6 +611,25 @@ class TransplantAPITests(TestCase):
             action=AuditLog.Action.CREATE,
         ).exists())
 
+    def test_create_referral_with_coordinator_moves_to_under_evaluation(self):
+        resp = self.hep_client.post('/api/transplant/cases/', {
+            'recipient': self.recipient.pk,
+            'referral_date': '2026-11-01',
+            'coordinator': self.coordinator.pk,
+        }, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['status'], 'under_evaluation')
+
+    def test_assign_coordinator_moves_referred_case_to_under_evaluation(self):
+        case = _create_case(self.recipient, self.hepatologist)
+        resp = self.coord_client.patch(
+            f'/api/transplant/cases/{case.pk}/update/',
+            {'coordinator': self.coordinator.pk},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['status'], 'under_evaluation')
+
     def test_coordinator_cannot_refer(self):
         """Only hepatologists can refer."""
         resp = self.coord_client.post('/api/transplant/cases/', {
@@ -633,7 +652,7 @@ class TransplantAPITests(TestCase):
 
     # ── Status Transition ────────────────────────────────────────────
     def test_status_transition_via_api(self):
-        case = _create_case(self.recipient, self.hepatologist)
+        case = _create_case(self.recipient, self.hepatologist, coordinator=self.coordinator)
         resp = self.coord_client.post(
             f'/api/transplant/cases/{case.pk}/status/',
             {'status': 'under_evaluation'}, format='json',
@@ -696,6 +715,7 @@ class TransplantAPITests(TestCase):
                     _make_patient(category='recipient'),
                     self.hepatologist,
                     status=initial_status,
+                    coordinator=self.coordinator,
                 )
                 response = self.coord_client.post(
                     f'/api/transplant/cases/{case.pk}/status/',
@@ -1286,3 +1306,132 @@ class FullWorkflowTest(TestCase):
         case.transition_to('closed')
         self.assertEqual(case.status, 'closed')
         self.assertIsNotNone(case.closed_at)
+
+    def test_only_assigned_coordinator_can_move_referred_case_to_evaluation(self):
+        case = _create_case(
+            self.recipient,
+            self.hepatologist,
+            coordinator=self.coordinator,
+        )
+
+        other_coordinator = _make_staff('api_other_coord', T.TRANSPLANT_COORDINATOR)
+        other_client = _authed_client(other_coordinator.user)
+        denied = other_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'under_evaluation'},
+            format='json',
+        )
+        self.assertEqual(denied.status_code, status.HTTP_400_BAD_REQUEST)
+
+        allowed = self.coord_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'under_evaluation'},
+            format='json',
+        )
+        self.assertEqual(allowed.status_code, status.HTTP_200_OK)
+        case.refresh_from_db()
+        self.assertEqual(case.status, TransplantCase.Status.UNDER_EVALUATION)
+
+    def test_assigned_coordinator_can_close_case(self):
+        case = _create_case(
+            self.recipient,
+            self.hepatologist,
+            coordinator=self.coordinator,
+        )
+        resp = self.coord_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'closed'},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        case.refresh_from_db()
+        self.assertEqual(case.status, TransplantCase.Status.CLOSED)
+
+    def test_followup_status_requires_completed_surgery(self):
+        case = _create_case(
+            self.recipient,
+            self.hepatologist,
+            coordinator=self.coordinator,
+            status=TransplantCase.Status.TRANSPLANTED,
+        )
+        resp = self.coord_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'follow_up'},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        case.refresh_from_db()
+        self.assertEqual(case.status, TransplantCase.Status.FOLLOW_UP)
+
+    def test_donor_cannot_be_added_to_a_second_case(self):
+        first_case = _create_case(
+            self.recipient,
+            self.hepatologist,
+            status=TransplantCase.Status.UNDER_EVALUATION,
+        )
+        CaseDonor.objects.create(case=first_case, donor=self.donor_patient)
+
+        second_recipient = _make_patient(category='recipient', first_name='SecondRecipient')
+        second_case = _create_case(
+            second_recipient,
+            self.hepatologist,
+            status=TransplantCase.Status.UNDER_EVALUATION,
+        )
+        resp = self.coord_client.post(
+            f'/api/transplant/cases/{second_case.pk}/donors/',
+            {'donor': self.donor_patient.pk},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_manual_under_evaluation_transition_is_not_allowed(self):
+        case = _create_case(self.recipient, self.hepatologist, coordinator=self.coordinator)
+        resp = self.coord_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'under_evaluation'}, format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('automatically', str(resp.data))
+
+    def test_only_assigned_coordinator_can_move_to_committee_review(self):
+        case = _create_case(
+            self.recipient,
+            self.hepatologist,
+            coordinator=self.coordinator,
+            status=TransplantCase.Status.UNDER_EVALUATION,
+        )
+        ChecklistItem.objects.create(
+            case=case,
+            patient=self.recipient,
+            item_name='Assessment complete',
+            item_type='clinical',
+            is_required=True,
+            status='done',
+        )
+
+        denied_hep = self.hep_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'committee_review'}, format='json',
+        )
+        self.assertEqual(denied_hep.status_code, status.HTTP_403_FORBIDDEN)
+
+        allowed = self.coord_client.post(
+            f'/api/transplant/cases/{case.pk}/status/',
+            {'status': 'committee_review'}, format='json',
+        )
+        self.assertEqual(allowed.status_code, status.HTTP_200_OK)
+        self.assertEqual(allowed.data['status'], 'committee_review')
+
+    def test_hepatologist_and_surgeon_cannot_add_donors(self):
+        case = _create_case(
+            self.recipient,
+            self.hepatologist,
+            coordinator=self.coordinator,
+            status=TransplantCase.Status.UNDER_EVALUATION,
+        )
+        for client in (self.hep_client, self.surg_client):
+            denied = client.post(
+                f'/api/transplant/cases/{case.pk}/donors/',
+                {'donor': self.donor_patient.pk}, format='json',
+            )
+            self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)

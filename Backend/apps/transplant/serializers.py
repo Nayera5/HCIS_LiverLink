@@ -140,7 +140,10 @@ class TransplantCaseCreateSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data['referred_by'] = self.context['staff']
         validated_data['status'] = TransplantCase.Status.REFERRED
-        return super().create(validated_data)
+        case = super().create(validated_data)
+        if case.coordinator_id:
+            case.transition_to(TransplantCase.Status.UNDER_EVALUATION)
+        return case
 
 
 class TransplantCaseStatusSerializer(serializers.Serializer):
@@ -181,6 +184,17 @@ class CaseDonorSerializer(serializers.ModelSerializer):
             if donor.category not in ('donor',):
                 raise serializers.ValidationError({
                     'donor': 'Only registered donors can be added as candidates.'
+                })
+            if CaseDonor.objects.filter(donor=donor).exclude(case=case).exists():
+                raise serializers.ValidationError({
+                    'donor': 'This donor is already assigned to another transplant case.'
+                })
+            if Surgery.objects.filter(
+                case_donor__donor=donor,
+                status=Surgery.Status.COMPLETED,
+            ).exists():
+                raise serializers.ValidationError({
+                    'donor': 'This donor has already donated and cannot be selected again.'
                 })
         return attrs
 
@@ -252,7 +266,8 @@ class CommitteeMemberSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CommitteeMember
-        fields = ['id', 'staff', 'staff_detail', 'vote']
+        fields = ['id', 'staff', 'staff_detail', 'vote'
+        ]
         read_only_fields = ['id']
 
 
@@ -326,6 +341,12 @@ class SurgeryTeamMemberSerializer(serializers.ModelSerializer):
         view = self.context.get('view')
         surgery_id = view.kwargs.get('surgery_pk') if view else None
         staff = attrs.get('staff')
+        if surgery_id:
+            surgery = Surgery.objects.filter(pk=surgery_id).first()
+            if surgery and staff and staff.pk == surgery.lead_surgeon_id:
+                raise serializers.ValidationError({
+                    'staff': 'The lead surgeon is already assigned to this surgery as the Lead surgeon.',
+                })
         if surgery_id and staff and SurgeryTeamMember.objects.filter(
             surgery_id=surgery_id,
             staff=staff,
@@ -397,7 +418,14 @@ class SurgeryCreateSerializer(serializers.ModelSerializer):
         surgery = Surgery.objects.create(**validated_data)
         # Update case status to surgery_scheduled
         surgery.case.transition_to(TransplantCase.Status.SURGERY_SCHEDULED)
-        # Create team members
+        # The lead surgeon is always a required surgical team member.
+        if surgery.lead_surgeon_id:
+            SurgeryTeamMember.objects.get_or_create(
+                surgery=surgery,
+                staff=surgery.lead_surgeon,
+                defaults={'team_role': 'Lead surgeon'},
+            )
+        # Create additional team members supplied by the scheduler.
         for member in team_data:
             SurgeryTeamMember.objects.create(
                 surgery=surgery,

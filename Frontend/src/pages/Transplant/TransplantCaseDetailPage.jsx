@@ -29,7 +29,7 @@ const STATUS_LABELS = {
 
 export default function TransplantCaseDetailPage() {
   const { id } = useParams()
-  const { can } = useAuth()
+  const { can, user } = useAuth()
   const [tab, setTab] = useState('overview')
   const [actionError, setActionError] = useState('')
 
@@ -116,19 +116,13 @@ export default function TransplantCaseDetailPage() {
       )}
 
       {/* Status transitions */}
-      {can('transplant.manage') && c.available_transitions?.length > 0 && (
-        <div className="section-panel">
-          <h3>Actions</h3>
-          <div className="status-actions">
-            {c.available_transitions.map((s) => (
-              <button key={s} className={`btn ${s === 'approved' ? 'btn-success' : s === 'rejected' ? 'btn-danger' : 'btn-primary'}`}
-                onClick={() => handleStatusChange(s)}>
-                Move to: {STATUS_LABELS[s] || s}
-              </button>
-            ))}
-          </div>
-          {actionError && <p className="error-text" style={{ marginTop: 8 }}>{actionError}</p>}
-        </div>
+      {can('transplant.manage') && (
+        <CoordinatorActions
+          caseData={c}
+          user={user}
+          onStatusChange={handleStatusChange}
+          actionError={actionError}
+        />
       )}
 
       {/* Tabs */}
@@ -251,7 +245,7 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
       setSearchError('')
       if (q.length < 2) { setSearchResults([]); return }
       try {
-        const res = await listPatients({ search: q, category: 'donor', page_size: 10 })
+        const res = await listPatients({ search: q, category: 'donor', eligible_donor: 'true', page_size: 10 })
         setSearchResults(res.results || [])
       } catch (e) {
         setSearchResults([])
@@ -284,7 +278,7 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
       <div className="section-panel">
         <h3>
           Candidate Donors
-          {can('transplant.manage') && caseStatus === 'under_evaluation' && (
+          {can('transplant.manage_donors') && caseStatus === 'under_evaluation' && (
             <button className="btn btn-primary" onClick={() => setAdding(!adding)}>+ Add Donor</button>
           )}
         </h3>
@@ -316,12 +310,14 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
                 </td>
                 <td><Badge>{d.status}</Badge></td>
                 <td>
-                  <button className="btn" onClick={() => handleAboCheck(d.id)}>Check ABO</button>
-                  {can('transplant.manage') && d.status !== 'approved' && d.status !== 'withdrawn' && (
+                  {can('transplant.manage_donors') && d.status !== 'approved' && d.status !== 'withdrawn' && (
                     <>
                       <button className="btn btn-success" onClick={() => handleStatusChange(d.id, 'approved')} style={{ marginLeft: 4 }}>Approve</button>
                       <button className="btn" onClick={() => handleStatusChange(d.id, 'not_suitable')} style={{ marginLeft: 4 }}>Not Suitable</button>
                     </>
+                  )}
+                  {can('transplant.manage_donors') && d.status === 'approved' && (
+                    <button className="btn" onClick={() => handleStatusChange(d.id, 'withdrawn')} style={{ marginLeft: 4 }}>Withdraw</button>
                   )}
                 </td>
               </tr>
@@ -777,7 +773,7 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
                   {s.team_members.map((member) => (
                     <li key={member.id}>
                       {member.staff_detail?.name || 'Staff member'} — {member.team_role}
-                      {can('transplant.record_surgery') && (
+                      {(member.staff_detail?.id ?? member.staff) !== s.lead_surgeon && can('transplant.record_surgery') && (
                         <button className="btn btn-danger" onClick={() => handleRemoveTeamMember(member.id)} style={{ marginLeft: 8 }}>
                           Remove
                         </button>
@@ -797,9 +793,11 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
                       disabled={Boolean(staffError)}
                     >
                       <option value="">— Select staff —</option>
-                      {eligibleTeamStaff.map((member) => (
-                        <option key={member.id} value={member.id}>{member.name} · {member.job_title_display}</option>
-                      ))}
+                      {eligibleTeamStaff
+                        .filter((member) => member.id !== s.lead_surgeon && !s.team_members?.some((assigned) => assigned.staff === member.id))
+                        .map((member) => (
+                          <option key={member.id} value={member.id}>{member.name} · {member.job_title_display}</option>
+                        ))}
                     </select>
                   </div>
                   <div className="form-group">
@@ -866,6 +864,44 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
             </div>
           </div>
         )}
+      </div>
+    )
+  }
+
+  function CoordinatorActions({ caseData, user, onStatusChange, actionError }) {
+    if (user?.job_title !== 'transplant_coordinator') return null
+
+    const coordinatorId = user?.staff_profile?.id
+    if (!coordinatorId || caseData.coordinator_detail?.id !== coordinatorId) return null
+
+    const actions = []
+    if (caseData.status === 'under_evaluation') {
+      actions.push({ status: 'committee_review', label: 'Move to Committee Review' })
+    }
+    if (['referred', 'under_evaluation', 'committee_review', 'approved', 'surgery_scheduled'].includes(caseData.status)) {
+      actions.push({ status: 'closed', label: 'Move to Closed', danger: true })
+    }
+    if (caseData.status === 'transplanted') {
+      actions.push({ status: 'follow_up', label: 'Move to Follow-up' })
+    }
+
+    if (actions.length === 0) return null
+
+    return (
+      <div className="section-panel">
+        <h3>Actions</h3>
+        <div className="status-actions">
+          {actions.map((action) => (
+            <button
+              key={action.status}
+              className={`btn ${action.danger ? 'btn-danger' : 'btn-primary'}`}
+              onClick={() => onStatusChange(action.status)}
+            >
+              {action.label}
+            </button>
+          ))}
+        </div>
+        {actionError && <p className="error-text" style={{ marginTop: 8 }}>{actionError}</p>}
       </div>
     )
   }

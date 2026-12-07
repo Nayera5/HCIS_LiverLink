@@ -51,6 +51,7 @@ class MeSerializer(serializers.ModelSerializer):
         if staff is None:
             return None
         return {
+            'id': staff.pk,
             'job_title': staff.job_title,
             'job_title_display': staff.get_job_title_display(),
             'department': staff.department,
