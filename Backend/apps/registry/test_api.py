@@ -197,15 +197,36 @@ class ListSearchDetailTests(PatientAPITestBase):
         self.assertEqual((r.data['count'], r.data['results'][0]['first_name']), (4, 'Omar'))
         self.assertEqual(self.client.get('/api/patients/', {'category': 'bogus'}).data['count'], 4)
 
-    def test_list_hides_sensitive_details_detail_shows_them(self):
-        self.book_patient(self.other, self.rad)
+    def test_radiologist_cannot_list_or_open_patients(self):
         self.as_(self.rad)
-        row = self.client.get('/api/patients/', {'search': 'Other'}).data['results'][0]
-        self.assertNotIn('national_id', row)
-        self.assertNotIn('address', row)
-        detail = self.client.get(f'/api/patients/{self.other.pk}/').data
-        self.assertEqual(detail['national_id'], '29001011234567')
-        self.assertIn('age', detail)
+        response = self.client.get('/api/patients/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['count'], 0)
+        self.assertEqual(self.client.get(f'/api/patients/{self.other.pk}/').status_code, 404)
+
+    def test_radiologist_can_open_only_acquired_patient(self):
+        from apps.billing.models import Service
+        from apps.radiology.models import ImagingOrder
+
+        service = Service.objects.filter(category='imaging', is_active=True).first()
+        if service is None:
+            service = Service.objects.create(
+                code='IMG-RAD-TEST', name='Radiology test', category='imaging', price='100.00'
+            )
+        ImagingOrder.objects.create(
+            patient=self.other,
+            ordered_by=self.hep.staff_profile,
+            billing_service=service,
+            clinical_indication='Acquired for radiology',
+            status=ImagingOrder.Status.ACQUIRED,
+            acquired_by=self.rad.staff_profile,
+        )
+        self.as_(self.rad)
+        response = self.client.get('/api/patients/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row['id'] for row in response.data['results']], [self.other.pk])
+        self.assertEqual(self.client.get(f'/api/patients/{self.other.pk}/').status_code, 200)
+        self.assertEqual(self.client.get(f'/api/patients/{self.own.pk}/').status_code, 404)
 
     def test_doctors_only_see_patients_with_their_appointments(self):
         self.book_patient(self.own, self.hep)

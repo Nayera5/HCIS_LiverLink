@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router-dom'
 import { useAuth } from '../../auth/authContext'
 import Badge from '../../components/ui/Badge'
 import PageHeader from '../../components/ui/PageHeader'
+import { DonorComparison } from '../CDSS/cdssParts'
 import { useApi } from '../../hooks/useApi'
 import {
   getCase, updateCase, updateCaseStatus, listCaseDonors, addCaseDonor, updateDonorStatus, checkABO,
@@ -127,7 +128,7 @@ export default function TransplantCaseDetailPage() {
 
       {/* Tabs */}
       <div className="tabs">
-        {['overview', 'donors', 'checklist', 'decisions', 'surgery'].map((t) => (
+        {['overview', 'donors', 'checklist', 'decisions', 'surgery', ...(can('cdss.view') ? ['decision support'] : [])].map((t) => (
           <button key={t} className={`tab-btn ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
             {t.charAt(0).toUpperCase() + t.slice(1)}
           </button>
@@ -138,6 +139,7 @@ export default function TransplantCaseDetailPage() {
       {tab === 'donors' && <DonorsTab caseId={id} caseStatus={c.status} donors={donorList} reload={reloadDonors} can={can} />}
       {tab === 'checklist' && <ChecklistTab caseId={id} recipient={c.recipient} donors={donorList} items={checklistItems} reload={reloadChecklist} can={can} />}
       {tab === 'decisions' && <DecisionsTab caseId={id} decisions={decisionList} reload={reloadDecisions} caseStatus={c.status} can={can} reloadCase={reload} />}
+      {tab === 'decision support' && can('cdss.view') && <DonorComparison caseId={id} />}
       {tab === 'surgery' && <SurgeryTab caseId={id} surgeries={surgeryList} donors={donorList} reload={reloadSurgeries} caseStatus={c.status} can={can} reloadCase={reload} />}
     </div>
   )

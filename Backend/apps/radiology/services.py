@@ -19,6 +19,7 @@ from rest_framework.exceptions import ValidationError
 
 from apps.accounts.audit import audit
 from apps.accounts.models import AuditLog
+from apps.accounts.rbac import get_staff_profile
 from apps.notifications import events
 from apps.scheduling.models import Appointment
 
@@ -149,6 +150,10 @@ def release(request, order, new_status, *, reason="", by_patient=False):
 
 
 def acquire(request, order):
+    staff = get_staff_profile(request.user)
+    if staff is not None:
+        order.acquired_by = staff
+        order.save(update_fields=["acquired_by"])
     appointment = active_booking(order)
     if appointment:
         if timezone.localdate(appointment.start_time) > timezone.localdate():

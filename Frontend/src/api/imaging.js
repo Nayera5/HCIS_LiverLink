@@ -1,5 +1,5 @@
 // Imaging orders and scan bookings API (backend: apps/radiology). Permissions are enforced server-side.
-import { authRequest, toQuery } from './http'
+import { authFetch, authRequest, toQuery } from './http'
 
 const post = (path, body = {}) => authRequest(`/radiology/${path}`, { method: 'POST', body })
 
@@ -64,4 +64,36 @@ export function publishScanSlot(id, isPublished) {
 
 export function deleteScanSlot(id) {
   return authRequest(`/radiology/slots/${id}/`, { method: 'DELETE' })
+}
+
+// --- DICOM studies (backend-mediated, credentials never reach the browser) ----------------
+export function listDicomStudies(patientId) {
+  return authRequest(`/radiology/patients/${patientId}/dicom-studies/`)
+}
+
+export async function uploadDicom(patientId, file, imagingOrderId) {
+  const body = new FormData()
+  body.append('patient', patientId)
+  body.append('file', file)
+  if (imagingOrderId) body.append('imaging_order', imagingOrderId)
+  return authRequest('/radiology/dicom-upload/', { method: 'POST', body })
+}
+
+export async function fetchDicomPreview(instanceId) {
+  const response = await authFetch(`/radiology/dicom-instances/${instanceId}/preview/`)
+  if (!response.ok) {
+    let detail = 'Could not render this DICOM image.'
+    try {
+      const data = await response.json()
+      detail = data.detail || data?.detail?.[0] || detail
+    } catch {
+      // Keep the fallback message if the server response is not JSON.
+    }
+    throw new Error(detail)
+  }
+  return response.blob()
+}
+
+export async function deleteDicomInstance(instanceId) {
+  return authFetch(`/radiology/dicom-instances/${instanceId}/`, { method: 'DELETE' })
 }

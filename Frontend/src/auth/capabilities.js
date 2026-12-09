@@ -56,6 +56,12 @@ export const CAPABILITY_DESCRIPTIONS = {
   'transplant.record_surgery': 'Schedule and record transplant surgeries',
   'transplant.view_followup': 'View post-transplant follow-up plans and visits',
   'transplant.manage_followup': 'Manage follow-up visits and recovery records',
+  'cdss.view': 'View decision support: MELD, Milan, AFP and donor checks, and clinical alerts',
+  'cdss.run': 'Recalculate decision support assessments',
+  'cdss.decide': 'Accept or override decision support suggestions, with a reason',
+  'cdss.acknowledge': 'Acknowledge clinical alerts',
+  'cdss.acknowledge_missing_test': 'Acknowledge missing-test alerts',
+  'cdss.thresholds': 'Configure decision support thresholds (GRWR, remnant, donor age and BMI, AFP)',
 }
 
 // Capabilities whose pages exist today. Capabilities of later stages are added here when
@@ -75,6 +81,7 @@ export const IMPLEMENTED_CAPABILITIES = new Set([
   'self.patient_record', 'self.appointments', 'self.donor_applications', 'self.consents', 'self.medical_records', 'self.profile',
   'transplant.view', 'transplant.manage', 'transplant.manage_donors', 'transplant.refer', 'transplant.committee_decide',
   'transplant.record_surgery', 'transplant.view_followup', 'transplant.manage_followup',
+  'cdss.view', 'cdss.run', 'cdss.decide', 'cdss.acknowledge', 'cdss.acknowledge_missing_test', 'cdss.thresholds',
 ])
 
 export function describeCapabilities(capabilities = []) {

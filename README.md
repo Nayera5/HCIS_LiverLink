@@ -155,6 +155,34 @@ The frontend reads the backend address from `VITE_API_URL` in `Frontend/.env` (d
 Lab orders go to a simulated external lab, and results come back, as HL7 messages. LiverLink works without it.
 See [HL7_INTEGRATION.md](HL7_INTEGRATION.md) to run it.
 
+## 7. Clinical Decision Support (CDSS)
+
+The CDSS calculates MELD / MELD-Na / MELD 3.0, checks AFP, abnormal labs and missing tests, and compares candidate donors (ABO, age, BMI; GRWR and remnant wait for the imaging module). It only suggests: a doctor accepts or overrides each suggestion, and every view, run, decision and threshold change is audited. The full design is in [LiverLink_CDSS_Implementation_Spec.md](LiverLink_CDSS_Implementation_Spec.md).
+
+After `migrate`, create the default thresholds once:
+
+```bash
+python manage.py seed_lab_tests      # if not done yet: the CDSS reads these LOINC codes
+python manage.py seed_cdss           # default thresholds (rerunning keeps values an admin changed)
+python manage.py seed_cdss --demo    # optional: demo patients "Demo ..." and a demo transplant case
+```
+
+Assessments run by themselves when a lab result, patient data, a case donor or a checklist item changes. Staleness and missing-test checks also run once a day, the first time that day someone with CDSS access loads the app (the alert badge triggers it); to run them on a schedule instead:
+
+```bash
+python manage.py cdss_check          # once
+python manage.py cdss_check --loop   # keep running, checking once a day
+```
+
+| Where | Who |
+|---|---|
+| Patient profile → **Decision support** | Hepatologist, surgeon, radiologist, coordinator |
+| Sidebar → **Clinical alerts** (badge = alerts needing attention) | The same roles |
+| Transplant case → **Decision support** tab (donor comparison) | The same roles |
+| Sidebar → **CDSS thresholds** | Super admin |
+
+Only hepatologists and surgeons can recalculate, decide or acknowledge alerts; coordinators can acknowledge missing-test alerts. Doctors only see patients they have an appointment with, so to try the demo patients as a doctor, book them an appointment first (a coordinator sees them straight away).
+
 ---
 
 ## Database

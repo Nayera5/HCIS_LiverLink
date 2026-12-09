@@ -174,3 +174,32 @@ def pending_tasks(case, items, *, since):
         if notify(user, T.PENDING_TASK, message, title=f'Case #{case.pk}: missing items', related=case):
             created += 1
     return created
+
+
+# --------------------------------------------------------------------------- clinical decision support (module 10)
+
+def clinical_alerts_raised(patient, alerts, *, cases=(), fallback_staff=None):
+    """
+    New warning/critical CDSS alerts for `patient`: tell the referring doctor and the coordinator(s)
+    of each open transplant case, or else `fallback_staff` (doctor of the latest encounter).
+    In-app only (clinical_alert is not in NOTIFICATION_EMAIL_TYPES); the text holds no clinical values.
+    Returns how many notifications were created.
+    """
+    if not alerts:
+        return 0
+    users = {}
+    for case in cases:
+        for user in [_staff_user(case.referred_by), *_coordinator_users(case)]:
+            if user is not None:
+                users[user.pk] = user
+    if not users and fallback_staff is not None:
+        users[fallback_staff.user.pk] = fallback_staff.user
+    severity = 'critical' if any(a.severity == 'critical' for a in alerts) else 'warning'
+    count = len(alerts)
+    message = (f'{count} new {severity} clinical alert{"s" if count != 1 else ""} for patient MRN {patient.mrn}. '
+               'Open the alert inbox in LiverLink to review.')
+    created = 0
+    for user in users.values():
+        if notify(user, T.CLINICAL_ALERT, message, title=f'Clinical alert ({severity})', related=patient):
+            created += 1
+    return created

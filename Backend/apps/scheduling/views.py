@@ -15,6 +15,7 @@ Appointments are never deleted: cancelled and no-show visits are kept for report
 Audit (module 1 audit log): create, reschedule (update) and status changes.
 """
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import mixins, viewsets
@@ -129,6 +130,16 @@ class AppointmentViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         user = self.request.user
         if not can_view_all(user):  # portal user
             qs = qs.filter(patient__user=user)
+        elif user.is_authenticated:
+            staff = get_staff_profile(user)
+            if staff is not None and staff.job_title == Staff.JobTitle.RADIOLOGIST:
+                from apps.radiology.models import ImagingOrder
+                acquired_patient_ids = ImagingOrder.objects.filter(
+                    status=ImagingOrder.Status.ACQUIRED,
+                ).filter(
+                    Q(acquired_by=staff) | Q(appointments__imaging_slot__created_by=staff)
+                ).values_list("patient_id", flat=True)
+                qs = qs.filter(patient_id__in=acquired_patient_ids).distinct()
         params = self.request.query_params
         qs = _filter(qs, params, ("staff", "patient", "status", "appointment_type"))
         date_from, date_to = _date_param(params, "date_from"), _date_param(params, "date_to")

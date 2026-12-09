@@ -28,8 +28,123 @@
   overflow-wrap: anywhere;
 }
 
+.dicom-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 220px) minmax(280px, 1fr);
+  gap: 16px;
+  min-height: 420px;
+}
+
+.dicom-study-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 460px;
+  overflow-y: auto;
+}
+
+.dicom-study {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.dicom-study span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.dicom-instance {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 7px 8px;
+  text-align: left;
+}
+
+.dicom-instance.is-active {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.dicom-instance-row {
+  align-items: center;
+  display: flex;
+  gap: 4px;
+}
+
+.dicom-instance-row .dicom-instance {
+  flex: 1;
+  min-width: 0;
+}
+
+.dicom-instance-remove {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: #b42318;
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 20px;
+  height: 30px;
+  justify-content: center;
+  line-height: 1;
+  width: 30px;
+}
+
+.dicom-instance-remove:hover {
+  background: #fee4e2;
+}
+
+.dicom-viewer {
+  min-width: 0;
+}
+
+.dicom-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.dicom-canvas {
+  align-items: center;
+  background: #111;
+  border-radius: 8px;
+  display: flex;
+  height: 420px;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+.dicom-canvas img {
+  max-height: 390px;
+  max-width: 390px;
+  object-fit: contain;
+  transform-origin: center;
+  transition: transform 80ms linear;
+}
+
+.dicom-canvas--empty {
+  color: #bbb;
+}
+
 @media (max-width: 560px) {
   .filter-bar--imaging {
     grid-template-columns: 1fr;
+  }
+  .dicom-layout {
+    grid-template-columns: 1fr;
+  }
+  .dicom-study-list {
+    max-height: 220px;
   }
 }

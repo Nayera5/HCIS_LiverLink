@@ -53,7 +53,7 @@ STAFF_CAPABILITIES = {
     # Super Admin does not see consent records; consent actions are monitored via the audit log.
     'consents.view': CLINICAL_READERS - {T.SUPER_ADMIN},
     # EMR (module 4): clinical readers view; only the treating doctors write and sign.
-    'emr.view': CLINICAL_READERS,
+    'emr.view': CLINICAL_READERS - {T.RADIOLOGIST},
     'emr.write': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
     # Radiology (module 7): doctors order and cancel their own orders; the radiologist publishes scan
     # slots, schedules / confirms, marks acquired and cancels; the coordinator only follows up.
@@ -70,7 +70,7 @@ STAFF_CAPABILITIES = {
     # Scheduling (module 3): doctors manage their own working hours; super admin manages anyone's.
     'schedules.manage_own': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON, T.RADIOLOGIST}),
     'schedules.manage_all': frozenset({T.SUPER_ADMIN}),
-    'appointments.view': CLINICAL_READERS,
+    'appointments.view': CLINICAL_READERS - {T.RADIOLOGIST},
     'appointments.book_any': frozenset({T.SUPER_ADMIN, T.TRANSPLANT_COORDINATOR}),  # on behalf of patients
     'appointments.check_in': frozenset({T.TRANSPLANT_COORDINATOR}),                 # check-in and no-show
     # Transplant (modules 11-12): case management, committee, surgery and follow-up.
@@ -80,8 +80,16 @@ STAFF_CAPABILITIES = {
     'transplant.refer': frozenset({T.HEPATOLOGIST}),
     'transplant.committee_decide': frozenset({T.HEPATOLOGIST}),
     'transplant.record_surgery': frozenset({T.TRANSPLANT_SURGEON}),
-    'transplant.view_followup': CLINICAL_READERS,
+    'transplant.view_followup': CLINICAL_READERS - {T.RADIOLOGIST},
     'transplant.manage_followup': frozenset({T.TRANSPLANT_COORDINATOR, T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    # Clinical decision support (module 10). Super Admin edits thresholds only (no clinical content);
+    # the coordinator may acknowledge only missing-test alerts (checked per alert in apps/cdss/views.py).
+    'cdss.view': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON, T.RADIOLOGIST, T.TRANSPLANT_COORDINATOR}),
+    'cdss.run': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.decide': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.acknowledge': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.acknowledge_missing_test': frozenset({T.TRANSPLANT_COORDINATOR}),
+    'cdss.thresholds': frozenset({T.SUPER_ADMIN}),
     # Reporting & analytics (module 15). Super admin sees every report.
     'reports.patients': frozenset({T.SUPER_ADMIN, T.TRANSPLANT_COORDINATOR, T.HEPATOLOGIST}),
     'reports.financial': frozenset({T.SUPER_ADMIN, T.BILLING_ADMIN}),

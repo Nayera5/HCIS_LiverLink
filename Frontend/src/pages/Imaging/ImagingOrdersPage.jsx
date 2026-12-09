@@ -68,7 +68,7 @@ export default function ImagingOrdersPage() {
         </div>
         {filters.patient && (
           <p className="panel-inset muted-text">
-            Showing orders for one patient. <Link to={`/patients/${filters.patient}`}>Open patient</Link>
+            Showing orders for the selected patient.
           </p>
         )}
         {error && (

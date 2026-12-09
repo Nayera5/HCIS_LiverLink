@@ -1,9 +1,16 @@
 """Imaging order, scan slot and booking API tests (module 7, stage 1)."""
 import datetime
+import io
+import tempfile
 from unittest import mock
 
+import numpy as np
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
+from django.test import override_settings
 from django.utils import timezone
+from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from apps.accounts.models import AuditLog
 from apps.billing.models import InvoiceItem, Service
@@ -14,7 +21,7 @@ from apps.registry.test_api import PatientAPITestBase
 from apps.scheduling.models import Appointment
 
 from . import services
-from .models import ImagingOrder, ImagingSlot
+from .models import DicomInstance, ImagingOrder, ImagingSlot
 
 URL = "/api/radiology/orders/"
 MY = "/api/radiology/my-orders/"
@@ -694,3 +701,122 @@ class SchedulingIntegrationTests(RadiologyTestBase):
         note = Notification.objects.get(title="Upcoming scan", channel="in_app")
         self.assertIn(self.service.name, note.message)
         self.assertNotIn("Dr.", note.message)
+
+
+class DicomUploadTests(RadiologyTestBase):
+    def acquire_order(self, patient):
+        return ImagingOrder.objects.create(
+            patient=patient,
+            ordered_by=self.hep.staff_profile,
+            billing_service=self.service,
+            clinical_indication="DICOM upload test",
+            status=ImagingOrder.Status.ACQUIRED,
+            acquired_by=self.rad.staff_profile,
+        )
+
+    def synthetic_dicom(self, patient_id):
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+        meta.MediaStorageSOPInstanceUID = generate_uid()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds = FileDataset("synthetic.dcm", {}, file_meta=meta, preamble=b"\0" * 128)
+        ds.SOPClassUID = meta.MediaStorageSOPClassUID
+        ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+        ds.StudyInstanceUID = generate_uid()
+        ds.SeriesInstanceUID = generate_uid()
+        ds.PatientID = patient_id
+        ds.Modality = "CT"
+        ds.Rows = 8
+        ds.Columns = 8
+        ds.PhotometricInterpretation = "MONOCHROME2"
+        ds.SamplesPerPixel = 1
+        ds.BitsAllocated = 16
+        ds.BitsStored = 16
+        ds.HighBit = 15
+        ds.PixelRepresentation = 0
+        ds.PixelData = np.arange(64, dtype=np.uint16).reshape(8, 8).tobytes()
+        output = io.BytesIO()
+        ds.save_as(output, enforce_file_format=True)
+        return output.getvalue()
+
+    def test_radiologist_uploads_and_previews_valid_dicom(self):
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            self.acquire_order(self.own)
+            payload = self.synthetic_dicom(self.own.mrn)
+            upload = SimpleUploadedFile("synthetic.dcm", payload, content_type="application/dicom")
+            self.as_(self.rad)
+            response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": upload},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+            instance_id = response.data["instance_id"]
+            preview = self.client.get(f"/api/radiology/dicom-instances/{instance_id}/preview/")
+            self.assertEqual(preview.status_code, 200)
+            self.assertEqual(preview["Content-Type"], "image/png")
+            download = self.client.get(f"/api/radiology/dicom-instances/{instance_id}/download/")
+            self.assertEqual(download.status_code, 200)
+            self.assertEqual(download["Content-Type"], "application/dicom")
+            download.close()
+            deleted = self.client.delete(f"/api/radiology/dicom-instances/{instance_id}/")
+            self.assertEqual(deleted.status_code, 204)
+            self.assertFalse(DicomInstance.objects.filter(pk=instance_id).exists())
+            self.assertEqual(
+                self.client.get(f"/api/radiology/dicom-instances/{instance_id}/preview/").status_code,
+                404,
+            )
+
+    def test_invalid_file_and_patient_mismatch_are_rejected(self):
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            self.as_(self.rad)
+            self.acquire_order(self.own)
+            invalid = SimpleUploadedFile("bad.dcm", b"not dicom", content_type="application/dicom")
+            response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": invalid},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 400)
+            mismatch = SimpleUploadedFile(
+                "mismatch.dcm",
+                self.synthetic_dicom("DIFFERENT-MRN"),
+                content_type="application/dicom",
+            )
+            response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": mismatch},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("Patient ID", str(response.data))
+
+    def test_upload_permission_and_cross_patient_preview_are_restricted(self):
+        payload = self.synthetic_dicom(self.own.mrn)
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            upload = SimpleUploadedFile("synthetic.dcm", payload, content_type="application/dicom")
+            self.as_(self.hep)
+            response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": upload},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 403)
+
+    def test_radiologist_cannot_upload_or_view_unacquired_patient(self):
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            payload = self.synthetic_dicom(self.own.mrn)
+            upload = SimpleUploadedFile("synthetic.dcm", payload, content_type="application/dicom")
+            self.as_(self.rad)
+            upload_response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": upload},
+                format="multipart",
+            )
+            self.assertEqual(upload_response.status_code, 403)
+            list_response = self.client.get(f"/api/radiology/patients/{self.own.pk}/dicom-studies/")
+            self.assertEqual(list_response.status_code, 403)
