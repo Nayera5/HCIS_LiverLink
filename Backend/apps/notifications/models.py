@@ -9,6 +9,8 @@ Where notifications come from (see apps.notifications.events and .tasks):
 - case_update: every transplant case stage change (TransplantCase.transition_to).
 - pending_task: the periodic task tells the coordinator about open cases with pending
   required checklist items (missing tests or documents), at most once a day per case.
+- clinical_alert: new warning/critical CDSS alerts (apps.cdss). In-app only: never emailed, and the
+  message holds no clinical values.
 
 Email: types in settings.NOTIFICATION_EMAIL_TYPES are also emailed to users who have an email
 address (apps.notifications.emails). Each channel gets its own row: the inbox shows `in_app`
@@ -32,6 +34,7 @@ class Notification(models.Model):
         CASE_UPDATE = 'case_update', 'Case update'
         PENDING_TASK = 'pending_task', 'Pending task'
         FOLLOW_UP_REMINDER = 'follow_up_reminder', 'Follow-up reminder'
+        CLINICAL_ALERT = 'clinical_alert', 'Clinical alert'  # CDSS; in-app only (not emailed)
 
     class Channel(models.TextChoices):
         IN_APP = 'in_app', 'In-app'
@@ -58,7 +61,7 @@ class Notification(models.Model):
             models.CheckConstraint(
                 condition=Q(type__in=[
                     'appointment_reminder', 'result_ready', 'case_update', 'pending_task',
-                    'follow_up_reminder',
+                    'follow_up_reminder', 'clinical_alert',
                 ]),
                 name='notif_type_valid'),
             models.CheckConstraint(condition=Q(channel__in=['in_app', 'email']), name='notif_channel_valid'),

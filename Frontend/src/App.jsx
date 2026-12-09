@@ -4,6 +4,9 @@ import { PublicOnly, RequireAuth, RequireCapability } from './auth/guards'
 import AppShell from './components/layout/AppShell'
 import AppointmentsPage from './pages/Appointments/AppointmentsPage'
 import BookAppointmentPage from './pages/Appointments/BookAppointmentPage'
+import AlertInboxPage from './pages/CDSS/AlertInboxPage'
+import DecisionSupportPage from './pages/CDSS/DecisionSupportPage'
+import ThresholdsPage from './pages/CDSS/ThresholdsPage'
 import SchedulePage from './pages/Appointments/SchedulePage'
 import AuditLogsPage from './pages/AuditLogs/AuditLogsPage'
 import TransplantCasesPage from './pages/Transplant/TransplantCasesPage'
@@ -127,6 +130,14 @@ function App() {
               <Route element={<RequireCapability capability="emr.view" />}>
                 <Route path="patients/:id/medical-record" element={<MedicalRecordPage />} />
                 <Route path="encounters/:id" element={<EncounterPage />} />
+              </Route>
+
+              <Route element={<RequireCapability capability="cdss.view" />}>
+                <Route path="patients/:id/decision-support" element={<DecisionSupportPage />} />
+                <Route path="cdss/alerts" element={<AlertInboxPage />} />
+              </Route>
+              <Route element={<RequireCapability capability="cdss.thresholds" />}>
+                <Route path="admin/cdss-thresholds" element={<ThresholdsPage />} />
               </Route>
 
               <Route element={<RequireCapability capability="donor_applications.view" />}>

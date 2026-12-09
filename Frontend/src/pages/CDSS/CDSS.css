@@ -1,0 +1,215 @@
+/* Decision support (module 10). Uses the shared design tokens from index.css. */
+
+.cdss-disclaimer {
+  margin-bottom: 16px;
+}
+
+.cdss-symbol {
+  font-weight: 700;
+}
+
+.cdss-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--color-text);
+}
+
+.cdss-header {
+  margin-bottom: 20px;
+  padding: 16px 20px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+}
+
+.cdss-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.cdss-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.cdss-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cdss-card__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+.cdss-card__headline {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+.cdss-card__sub {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--color-text-muted);
+}
+
+.cdss-card__label {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+}
+
+.cdss-card__note .cdss-list {
+  margin: 0;
+}
+
+.cdss-card__missing .cdss-list {
+  color: var(--color-warning-strong);
+}
+
+.cdss-why {
+  margin-top: auto;
+  border-top: 1px solid var(--color-border);
+  padding-top: 8px;
+}
+
+.cdss-why summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-primary);
+}
+
+.cdss-why summary:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
+.cdss-why__meta {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.cdss-decision {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--color-warning-soft);
+  border-radius: var(--radius-md);
+}
+
+.cdss-decision--done {
+  background: var(--color-surface-muted);
+}
+
+.cdss-decision__state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+.cdss-decision__reason {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--color-text);
+}
+
+.cdss-recs {
+  margin-top: 14px;
+}
+
+.cdss-note {
+  margin: 12px 0 0;
+  font-size: 13px;
+}
+
+.cdss-dialog {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.cdss-dialog__suggestion {
+  margin-bottom: 12px;
+}
+
+.cdss-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+
+.cdss-choice label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  cursor: pointer;
+}
+
+.cdss-alerts__message {
+  margin-top: 2px;
+  font-size: 13.5px;
+  color: var(--color-text);
+}
+
+.cdss-mini {
+  margin-bottom: 12px;
+}
+
+.cdss-mini__alerts {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-text-muted);
+}
+
+.cdss-filters {
+  grid-template-columns: repeat(3, minmax(150px, 1fr)) auto;
+}
+
+.cdss-threshold-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cdss-threshold-input .field__input {
+  width: 120px;
+  height: 38px;
+}
+
+@media (max-width: 720px) {
+  .cdss-filters {
+    grid-template-columns: 1fr;
+  }
+}

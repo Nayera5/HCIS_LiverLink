@@ -43,6 +43,8 @@ def record_result(result, value, result_time=None, hl7_message=None):
     order.refresh_status()
     if order.status == LabOrder.Status.RESULTED and not was_resulted:
         _on_order_resulted(order)
+    from apps.cdss.services import hooks  # module 10: re-run decision support after commit
+    hooks.lab_result_saved(result)
     return result
 
 

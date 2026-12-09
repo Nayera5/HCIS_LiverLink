@@ -6,6 +6,7 @@ import { useAuth } from '../../auth/authContext'
 import Alert from '../../components/ui/Alert'
 import { LoadingBlock } from '../../components/ui/Feedback'
 import PageHeader from '../../components/ui/PageHeader'
+import { DecisionSupportPanel } from '../CDSS/cdssParts'
 import { useApi } from '../../hooks/useApi'
 import { ageSex, categoryBadge, patientName } from '../Patients/patientDisplay'
 import { ImagingOrdersPanel } from '../Imaging/imagingParts'
@@ -60,6 +61,7 @@ export default function MedicalRecordPage() {
           <DocumentsPanel patientId={patient.id} canEdit={canEdit} />
         </div>
         <div className="content-stack">
+          {can('cdss.view') && <DecisionSupportPanel patientId={patient.id} />}
           <HistoryPanel patientId={patient.id} canEdit={canEdit} />
           {can('treatment_plans.view') && <PatientTreatmentPlansPanel patientId={patient.id} />}
           {can('reports.imaging_patient') && <PatientImagingReportsPanel />}

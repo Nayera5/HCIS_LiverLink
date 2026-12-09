@@ -98,10 +98,15 @@ export default function PatientDetailPage() {
         back={{ to: '/patients', label: 'Patients' }}
         eyebrow="Patient profile"
         title={patientName(patient)}
-        actions={!editing && (canEdit || can('emr.view') || can('appointments.view')) && (
+        actions={!editing && (canEdit || can('emr.view') || can('appointments.view') || can('cdss.view')) && (
           <>
             {can('emr.view') && (
               <Button as={Link} to={`/patients/${patient.id}/medical-record`}>Open medical record</Button>
+            )}
+            {can('cdss.view') && (
+              <Button variant="secondary" as={Link} to={`/patients/${patient.id}/decision-support`}>
+                Decision support
+              </Button>
             )}
             {can('appointments.view') && (
               <Button variant="secondary" as={Link} to={`/appointments?patient=${patient.id}&view=week&staff=all`}>

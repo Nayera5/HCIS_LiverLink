@@ -2,6 +2,7 @@
 // means any of them); the backend enforces the same rules. Later stages add their pages here.
 import { REPORT_CAPABILITIES } from '../../pages/Reports/reportDisplay'
 import {
+  AlertTriangleIcon,
   CheckCircleIcon,
   ClipboardIcon,
   ClockIcon,
@@ -32,6 +33,8 @@ export const NAV_SECTIONS = [
     label: 'Clinical',
     items: [
       { to: '/patients', label: 'Patients', icon: ClipboardIcon, capability: 'patients.view' },
+      // `badge` names a live count AppShell shows next to the label (alerts needing attention).
+      { to: '/cdss/alerts', label: 'Clinical alerts', icon: AlertTriangleIcon, capability: 'cdss.view', badge: 'cdssAlerts' },
       { to: '/lab/orders', label: 'Lab orders', icon: FlaskIcon, capability: 'labs.view' },
       { to: '/lab/pending', label: 'Pending tests', icon: ClockIcon, capability: 'labs.view' },
       { to: '/imaging/orders', label: 'Imaging orders', icon: ScanIcon, capability: 'imaging.view' },
@@ -94,6 +97,7 @@ export const NAV_SECTIONS = [
       { to: '/schedule', label: 'Doctor schedules', icon: ClockIcon, capability: 'schedules.manage_all' },
       { to: '/admin/audit-logs', label: 'Audit logs', icon: ShieldIcon, capability: 'audit.view' },
       { to: '/admin/hl7-messages', label: 'HL7 messages', icon: MailIcon, capability: 'hl7.monitor' },
+      { to: '/admin/cdss-thresholds', label: 'CDSS thresholds', icon: TargetIcon, capability: 'cdss.thresholds' },
     ],
   },
   {

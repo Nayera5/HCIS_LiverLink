@@ -26,6 +26,7 @@ from apps.accounts.audit import audit
 from apps.accounts.models import AuditLog
 from apps.accounts.permissions import HasCapability
 from apps.accounts.rbac import SCHEDULABLE_TITLES, get_staff_profile
+from apps.cdss.services import hooks as cdss_hooks
 
 from .models import Patient
 from .serializers import (
@@ -150,6 +151,7 @@ class PatientDetailView(generics.RetrieveUpdateAPIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         audit(request, A.UPDATE, ENTITY, entity_id=patient.pk, patient=patient)
+        cdss_hooks.patient_changed(patient, serializer.validated_data.keys())  # module 10
         patient = self.get_queryset().get(pk=patient.pk)
         return Response(PatientDetailSerializer(patient).data)
 
@@ -168,6 +170,7 @@ class PatientCategoryView(APIView):
             patient.category = new_category
             patient.save(update_fields=['category', 'updated_at'])
             audit(request, A.CATEGORY_CHANGE, ENTITY, entity_id=patient.pk, patient=patient)
+            cdss_hooks.patient_changed(patient, ['category'])  # module 10
         return Response(PatientDetailSerializer(patient).data)
 
 
