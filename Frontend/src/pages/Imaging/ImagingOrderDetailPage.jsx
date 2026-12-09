@@ -17,6 +17,7 @@ import { useApi } from '../../hooks/useApi'
 import { formatDateTime } from '../../utils/format'
 import { APPOINTMENT_STATUS, formatWhen } from '../Appointments/appointmentRules'
 import { ImagingStatusBadge, ScanSlotPicker } from './imagingParts'
+import AiAnalysisPanel from './AiAnalysisPanel'
 import DicomViewerPanel from './DicomViewerPanel'
 import { BOOKING_STATE, imagingActions } from './imagingRules'
 import '../Patients/Patients.css'
@@ -58,6 +59,7 @@ export default function ImagingOrderDetailPage() {
   const [reason, setReason] = useState('')
   const [errors, setErrors] = useState({})
   const [busy, setBusy] = useState(false)
+  const [uploads, setUploads] = useState(0) // new DICOM images: the AI panel reloads its series
   const back = { to: '/imaging/orders', label: 'Imaging orders' }
 
   if (loading && !order) return <LoadingBlock label="Loading imaging order" />
@@ -192,7 +194,11 @@ export default function ImagingOrderDetailPage() {
           </Panel>
         </div>
         {order.status === 'acquired' && (
-          <DicomViewerPanel patientId={order.patient} imagingOrderId={order.imaging_order_id} />
+          <>
+            <DicomViewerPanel patientId={order.patient} imagingOrderId={order.imaging_order_id}
+              onUploaded={() => setUploads((n) => n + 1)} />
+            <AiAnalysisPanel patientId={order.patient} refreshKey={uploads} />
+          </>
         )}
       </div>
 

@@ -77,6 +77,11 @@ def current_assessment_ids(case):
         | Q(case_donor__case=case), is_current=True).order_by('pk').values_list('pk', flat=True))
 
 
+def imaging_changed(patient_id):
+    """An AI liver analysis finished or was reviewed, or a radiology report was signed (Milan inputs)."""
+    _schedule('imaging', _run_liver, patient_id, 'imaging')
+
+
 def thresholds_changed():
     from .daily import rerun_all
     _schedule('threshold change', rerun_all, 'threshold_change')

@@ -9,7 +9,9 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from apps.accounts.models import AuditLog, User
+from apps.billing.models import Service
 from apps.labs.models import LabResult
+from apps.radiology.models import ImagingOrder
 from apps.registry.models import Patient
 from apps.scheduling.models import Appointment
 from apps.transplant.models import TransplantCase
@@ -36,13 +38,18 @@ class CdssApiBase(APITestCase):
         self.pat_user = User.objects.create_user('pat', 'pat@ll.test', 'Str0ng-Pass!2026', role='patient')
         self.patient.user = self.pat_user
         self.patient.save()
-        # Doctors see only patients they have an appointment with (registry.views.patients_visible_to).
+        # Visibility (registry.views.patients_visible_to): hepatologists and surgeons see patients they have
+        # an appointment with; radiologists see only patients whose scans they acquired.
         start = timezone.now() + datetime.timedelta(days=1)
-        for doctor in (self.hep, self.surgeon, self.rad):
+        for doctor in (self.hep, self.surgeon):
             Appointment.objects.create(patient=self.patient, staff=doctor.staff_profile, booked_by=self.coord,
                                        appointment_type='consultation', start_time=start,
                                        end_time=start + datetime.timedelta(minutes=30))
             start += datetime.timedelta(hours=1)
+        self.ct = Service.objects.create(code='IMG-CT-CDSS', name='CT abdomen', category='imaging', price=100)
+        ImagingOrder.objects.create(patient=self.patient, ordered_by=self.hep.staff_profile, billing_service=self.ct,
+                                    clinical_indication='Liver CT', status=ImagingOrder.Status.ACQUIRED,
+                                    acquired_by=self.rad.staff_profile)
         add_results(self.patient, self.hep, {**MELD_HIGH, '1742-6': 300})
         self.assessment, _ = runner.run_liver(self.patient.pk, 'test')
 
@@ -98,6 +105,16 @@ class RolePermissionTests(CdssApiBase):
         other = make_patient(first_name='Other')
         r = self.as_(self.hep).get(f'/api/cdss/patients/{other.pk}/summary/')
         self.assertEqual(r.status_code, 404)
+
+    def test_radiologist_sees_only_scanned_patients(self):
+        # An appointment does not give a radiologist access; only a scan they acquired does.
+        other = make_patient(first_name='Other')
+        start = timezone.now() + datetime.timedelta(days=2)
+        Appointment.objects.create(patient=other, staff=self.rad.staff_profile, booked_by=self.coord,
+                                   appointment_type='consultation', start_time=start,
+                                   end_time=start + datetime.timedelta(minutes=30))
+        self.assertEqual(self.as_(self.rad).get(f'/api/cdss/patients/{other.pk}/summary/').status_code, 404)
+        self.assertEqual(self.as_(self.rad).get(f'/api/cdss/patients/{self.patient.pk}/summary/').status_code, 200)
 
 
 class SummaryAndDetailTests(CdssApiBase):

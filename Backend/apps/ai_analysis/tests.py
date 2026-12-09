@@ -1,3 +1,435 @@
-from django.test import TestCase
+"""AI analysis API tests. The AI service is replaced by a fake (client functions are mocked)."""
+import io
+import shutil
+import tempfile
+import zipfile
 
-# Create your tests here.
+import pydicom
+from decimal import Decimal
+from unittest import mock
+
+from django.core.files.base import ContentFile
+from django.test import override_settings
+from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+from apps.accounts.models import AuditLog
+from apps.cdss.models import CDSSAssessment, ClinicalAlert
+from apps.radiology.models import DicomInstance, DicomStudy, ImagingOrder
+from apps.radiology.tests import RadiologyTestBase
+
+from . import client
+from .models import AIAnalysis, Lesion, RadiologyReport
+
+SERIES, OTHER_SERIES = '1.2.3.100', '1.2.3.200'
+
+RESULT = {
+    'model_version': 'TotalSegmentator 2.18.0', 'input': {'type': 'dicom'}, 'liver_volume_ml': 1650.4,
+    'lesion_count': 2, 'warnings': ['Couinaud segments skipped: test'],
+    'lesions': [
+        {'lesion_no': 1, 'volume_ml': 12.5, 'longest_axial_diameter_mm': 31.2, 'couinaud_segment': 'VII'},
+        {'lesion_no': 2, 'volume_ml': 1.1, 'longest_axial_diameter_mm': 12.0, 'couinaud_segment': None},
+    ],
+}
+
+
+def tiny_dicom(series_uid):
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = '1.2.840.10008.5.1.4.1.1.66.4'
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = FileDataset('x.dcm', {}, file_meta=meta, preamble=b'\0' * 128)
+    ds.SOPClassUID, ds.SOPInstanceUID = meta.MediaStorageSOPClassUID, meta.MediaStorageSOPInstanceUID
+    ds.SeriesInstanceUID = series_uid
+    out = io.BytesIO()
+    ds.save_as(out, enforce_file_format=True)
+    return out.getvalue()
+
+
+SEG_BYTES = tiny_dicom('1.2.3.999')
+
+
+@override_settings(AI_ANALYSIS_ASYNC=False, AI_POLL_SECONDS=0, AI_JOB_TIMEOUT_MINUTES=0)  # a job still running fails at once
+class AIAnalysisBase(RadiologyTestBase):
+    def setUp(self):
+        super().setUp()
+        self.media = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.media, ignore_errors=True)
+        media = override_settings(MEDIA_ROOT=self.media)
+        media.enable()
+        self.addCleanup(media.disable)
+        ImagingOrder.objects.create(patient=self.other, ordered_by=self.hep.staff_profile,
+                                    billing_service=self.service, clinical_indication='Liver CT',
+                                    status=ImagingOrder.Status.ACQUIRED, acquired_by=self.rad.staff_profile)
+        self.study = DicomStudy.objects.create(patient=self.other, uploaded_by=self.rad, modality='CT')
+        for series, count in ((SERIES, 2), (OTHER_SERIES, 1)):
+            for _ in range(count):
+                item = DicomInstance(study=self.study, series_instance_uid=series, series_description='CT')
+                item.file.save('img.dcm', ContentFile(tiny_dicom(series)))
+        self.url = f'/api/ai/studies/{self.study.pk}/analyses/'
+
+    def fake_service(self, job_status='completed', result=RESULT, error=''):
+        """Patch the AI service client; returns the submit mock."""
+        submit = mock.patch.object(client, 'submit', return_value={'job_id': 'job1', 'status': 'queued'}).start()
+        mock.patch.object(client, 'get_job', return_value={
+            'job_id': 'job1', 'status': job_status, 'result': result, 'error': error}).start()
+        mock.patch.object(client, 'download', return_value=SEG_BYTES).start()
+        self.addCleanup(mock.patch.stopall)
+        return submit
+
+    def run_ai(self, user=None, series=SERIES):
+        """POST a run; the run itself happens after the commit, so for a 201 the stored analysis is returned."""
+        self.as_(user or self.rad)
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(self.url, {'series_instance_uid': series}, format='json')
+        if r.status_code == 201:
+            r.data = self.client.get(f"/api/ai/analyses/{r.data['analysis_id']}/").data
+        return r
+
+    def completed_analysis(self):
+        self.fake_service()
+        return AIAnalysis.objects.get(pk=self.run_ai().data['analysis_id'])
+
+    def running_analysis(self):
+        return AIAnalysis.objects.create(study=self.study, series_instance_uid=SERIES, status='running',
+                                         ai_job_id='job1', requested_by=self.rad.staff_profile)
+
+    def review(self, analysis, **data):
+        self.as_(self.rad)
+        return self.client.post(f'/api/ai/analyses/{analysis.pk}/review/', data, format='json')
+
+
+class AIAnalysisTests(AIAnalysisBase):
+    # ------------------------------------------------------------------ running
+
+    def test_run_sends_only_the_chosen_series_and_saves_the_result(self):
+        sent = {}
+
+        def keep_zip(zip_path, series_uid, acquisition_number):
+            with zipfile.ZipFile(zip_path) as zf:
+                sent['files'] = len(zf.namelist())
+            return {'job_id': 'job1', 'status': 'queued'}
+
+        self.fake_service().side_effect = keep_zip
+        r = self.run_ai()
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(sent['files'], 2)  # not the image of the other series
+
+        analysis = AIAnalysis.objects.get(pk=r.data['analysis_id'])
+        self.assertEqual((analysis.status, analysis.review_status), ('completed', 'pending'))
+        self.assertEqual(analysis.ai_liver_volume_ml, Decimal('1650.4'))
+        self.assertEqual(analysis.model_version, 'TotalSegmentator 2.18.0')
+        self.assertEqual(analysis.seg_series_uid, '1.2.3.999')
+        self.assertTrue(analysis.seg_file)
+        lesions = list(analysis.lesions.all())
+        self.assertEqual([(l.lesion_no, l.couinaud_segment, l.ai_diameter_mm, l.review_status) for l in lesions],
+                         [(1, 'VII', Decimal('31.2'), 'pending'), (2, '', Decimal('12.0'), 'pending')])
+        self.assertTrue(AuditLog.objects.filter(entity_type='ai_analysis.aianalysis', entity_id=str(analysis.pk),
+                                                action='create').exists())
+        self.assertEqual(r.data['warnings'], ['Couinaud segments skipped: test'])
+
+        seg = self.client.get(f'/api/ai/analyses/{analysis.pk}/segmentation/')
+        self.assertEqual(seg.status_code, 200)
+        self.assertEqual(b''.join(seg.streaming_content), SEG_BYTES)
+
+    def test_failed_job_and_unreachable_service_end_as_failed(self):
+        self.fake_service(job_status='failed', result=None, error='TotalSegmentator task "total" failed')
+        r = self.run_ai()
+        self.assertEqual((r.data['status'], r.data['error_message']),
+                         ('failed', 'TotalSegmentator task "total" failed'))
+
+        mock.patch.object(client, 'submit', side_effect=client.AIServiceError('not reachable')).start()
+        r = self.run_ai()
+        self.assertEqual((r.data['status'], r.data['error_message']), ('failed', 'not reachable'))
+
+    def test_wrong_series_and_double_run_are_refused(self):
+        self.fake_service()
+        self.assertEqual(self.run_ai(series='9.9.9').status_code, 400)
+        self.running_analysis()
+        self.assertEqual(self.run_ai().status_code, 400)  # this series is already being analysed
+        self.assertEqual(self.run_ai(series=OTHER_SERIES).status_code, 201)
+
+    def test_timeout_ends_as_failed(self):
+        self.fake_service(job_status='running')
+        r = self.run_ai()
+        self.assertEqual(r.data['status'], 'failed')
+        self.assertIn('No result after', r.data['error_message'])
+
+    def test_refresh_saves_a_job_that_finished_later(self):
+        pk = self.running_analysis().pk  # as if the server had restarted during the run
+        self.fake_service(job_status='completed')
+        self.as_(self.rad)
+        r = self.client.post(f'/api/ai/analyses/{pk}/refresh/')
+        self.assertEqual((r.status_code, r.data['status'], len(r.data['lesions'])), (200, 'completed', 2))
+        self.assertEqual(self.client.post(f'/api/ai/analyses/{pk}/refresh/').status_code, 400)  # already done
+
+    # ------------------------------------------------------------------ who may do what
+
+    def test_permissions(self):
+        self.fake_service()
+        for user in (self.hep, self.surg, self.coord, self.pat_user, self.billing):
+            with self.subTest(user=user.username):
+                self.assertEqual(self.run_ai(user).status_code, 403)
+        pk = self.run_ai().data['analysis_id']
+        for user, code in ((self.hep, 200), (self.surg, 200), (self.pat_user, 403), (self.billing, 403)):
+            with self.subTest(user=user.username):
+                self.as_(user)
+                self.assertEqual(self.client.get(f'/api/ai/analyses/{pk}/').status_code, code)
+                self.assertEqual(self.client.get(self.url).status_code, code)
+        self.as_(self.hep)
+        self.assertEqual(self.client.post(f'/api/ai/analyses/{pk}/review/', {'decision': 'accepted'},
+                                          format='json').status_code, 403)
+
+    def test_radiologist_only_for_scans_they_acquired(self):
+        ImagingOrder.objects.all().delete()
+        self.fake_service()
+        self.assertEqual(self.run_ai().status_code, 403)
+        self.as_(self.rad)
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+
+    # ------------------------------------------------------------------ review
+
+    def test_accept_confirms_the_ai_values(self):
+        analysis = self.completed_analysis()
+        r = self.review(analysis, decision='accepted')
+        self.assertEqual(r.status_code, 200, r.data)
+        analysis.refresh_from_db()
+        self.assertEqual((analysis.review_status, analysis.confirmed_liver_volume_ml, analysis.reviewed_by),
+                         ('accepted', Decimal('1650.4'), self.rad.staff_profile))
+        for lesion in analysis.lesions.all():
+            self.assertEqual((lesion.review_status, lesion.confirmed_diameter_mm), ('accepted', lesion.ai_diameter_mm))
+        self.assertTrue(AuditLog.objects.filter(entity_id=str(analysis.pk), action='status_change').exists())
+
+    def test_edit_keeps_ai_and_confirmed_values(self):
+        analysis = self.completed_analysis()
+        first, second = analysis.lesions.all()
+        r = self.review(analysis, decision='edited', confirmed_liver_volume_ml='1600.0', note='Hilum excluded',
+                        lesions=[{'lesion_id': first.pk, 'review_status': 'edited', 'confirmed_diameter_mm': '34.0'},
+                                 {'lesion_id': second.pk, 'review_status': 'rejected'}])
+        self.assertEqual(r.status_code, 200, r.data)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.review_status, first.ai_diameter_mm, first.confirmed_diameter_mm),
+                         ('edited', Decimal('31.2'), Decimal('34.0')))
+        self.assertEqual((second.review_status, second.confirmed_diameter_mm), ('rejected', None))
+        self.assertEqual(r.data['confirmed_liver_volume_ml'], '1600.0')
+        self.assertEqual(r.data['ai_liver_volume_ml'], '1650.4')
+
+    def test_review_input_is_checked(self):
+        analysis = self.completed_analysis()
+        lesion = analysis.lesions.first()
+        bad = [
+            {'decision': 'rejected'},  # reason missing
+            {'decision': 'maybe'},
+            {'decision': 'accepted', 'confirmed_liver_volume_ml': '1500'},  # changes only with "edited"
+            {'decision': 'edited', 'lesions': [{'lesion_id': lesion.pk, 'review_status': 'edited'}]},  # no diameter
+            {'decision': 'edited', 'lesions': [{'lesion_id': 99999, 'review_status': 'rejected'}]},
+        ]
+        for data in bad:
+            with self.subTest(data=data):
+                self.assertEqual(self.review(analysis, **data).status_code, 400)
+        r = self.review(analysis, decision='rejected', note='Wrong phase')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual({l.review_status for l in analysis.lesions.all()}, {'rejected'})
+
+    def test_unfinished_analysis_cannot_be_reviewed_or_downloaded(self):
+        analysis = self.running_analysis()
+        self.assertEqual(self.review(analysis, decision='accepted').status_code, 400)
+        self.assertEqual(self.client.get(f'/api/ai/analyses/{analysis.pk}/segmentation/').status_code, 400)
+        self.assertEqual(Lesion.objects.count(), 0)
+
+
+class ReportAndCdssTests(AIAnalysisBase):
+    """Radiology report and the imaging-based CDSS (Milan) built on the reviewed AI result."""
+
+    def setUp(self):
+        super().setUp()
+        self.report_url = f'/api/ai/studies/{self.study.pk}/report/'
+
+    def review(self, analysis, **data):
+        with self.captureOnCommitCallbacks(execute=True):   # runs the CDSS hook
+            return super().review(analysis, **data)
+
+    def write_report(self, **data):
+        self.as_(self.rad)
+        body = {'impression': 'Liver lesion', 'vascular_invasion': 'absent', 'extrahepatic_spread': 'absent'}
+        return self.client.put(self.report_url, body | data, format='json')
+
+    def sign(self):
+        self.as_(self.rad)
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(self.report_url + 'sign/')
+
+    def current(self):
+        return CDSSAssessment.objects.get(patient=self.other, assessment_type='liver_assessment', is_current=True)
+
+    def classify(self, analysis, *categories):
+        return [{'lesion_id': l.pk, 'lirads_category': c} for l, c in zip(analysis.lesions.all(), categories)]
+
+    def test_finished_run_raises_review_alert_until_reviewed(self):
+        analysis = self.completed_analysis()
+        alert = ClinicalAlert.objects.get(patient=self.other, alert_type='review_needed')
+        self.assertIn(f'#{analysis.pk}', alert.message)
+        self.review(analysis, decision='accepted')
+        alert.refresh_from_db()
+        self.assertEqual(alert.status, 'resolved')
+
+    def test_reviewed_and_signed_imaging_gives_milan_within(self):
+        analysis = self.completed_analysis()
+        r = self.review(analysis, decision='accepted', classifications=self.classify(analysis, 'LR-5', 'LR-3'))
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual([(l['lirads_category'], l['counts_as_hcc']) for l in r.data['lesions']],
+                         [('LR-5', True), ('LR-3', False)])
+        self.assertEqual(self.current().milan_status, 'indeterminate')   # report not signed yet
+        self.assertIn('signed radiology report', self.current().results['MILAN']['missing'])
+
+        self.assertEqual(self.write_report(lirads_category='LR-5').status_code, 200)
+        r = self.sign()
+        self.assertEqual((r.status_code, r.data['status']), (200, 'signed'), r.data)
+        assessment = self.current()
+        self.assertEqual((assessment.milan_status, assessment.analysis_id), ('within', analysis.pk))
+        self.assertEqual(assessment.trigger, 'imaging')
+        self.assertEqual(assessment.input_snapshot['imaging']['report']['status'], 'signed')
+        self.assertIn('Within Milan criteria', assessment.recommendation)
+
+    def test_edited_large_lesion_is_outside_milan_with_alert(self):
+        analysis = self.completed_analysis()
+        first, second = analysis.lesions.all()
+        self.review(analysis, decision='edited', classifications=self.classify(analysis, 'LR-5'),
+                    lesions=[{'lesion_id': first.pk, 'review_status': 'edited', 'confirmed_diameter_mm': '55.0'},
+                             {'lesion_id': second.pk, 'review_status': 'rejected'}])
+        self.write_report()
+        self.sign()
+        assessment = self.current()
+        self.assertEqual(assessment.milan_status, 'outside')
+        self.assertEqual([l['number'] for l in assessment.input_snapshot['imaging']['lesions']], [1])  # rejected left out
+        self.assertTrue(ClinicalAlert.objects.filter(patient=self.other, alert_type='criteria_not_met',
+                                                     status='open').exists())
+
+    def test_rejected_result_is_not_used(self):
+        analysis = self.completed_analysis()
+        self.review(analysis, decision='rejected', note='Wrong phase')
+        self.assertEqual(self.current().milan_status, 'indeterminate')
+        self.assertIsNone(self.current().analysis_id)
+
+    def test_old_imaging_is_not_used(self):
+        self.study.study_date = '20200101'
+        self.study.save()
+        analysis = self.completed_analysis()
+        self.review(analysis, decision='accepted', classifications=self.classify(analysis, 'LR-5', 'LR-3'))
+        self.write_report()
+        self.sign()
+        self.assertEqual(self.current().milan_status, 'indeterminate')
+        self.assertIn('confirmed imaging from the last 90 days', self.current().results['MILAN']['missing'][0])
+
+    def test_report_rules(self):
+        analysis = self.completed_analysis()
+        self.assertEqual(self.sign().status_code, 400)                                  # nothing written
+        self.write_report(impression='', vascular_invasion='')
+        self.assertEqual(self.sign().status_code, 400)                                  # incomplete
+        self.write_report()
+        self.assertIn('Review the AI analysis', self.sign().data['detail'])            # AI not reviewed
+        lesion = analysis.lesions.first()
+        r = self.review(analysis, decision='edited', classifications=[{'lesion_id': lesion.pk, 'lirads_category': 'LR-5'}],
+                        lesions=[{'lesion_id': lesion.pk, 'review_status': 'rejected'}])
+        self.assertEqual(r.status_code, 400)                                            # rejected lesion classified
+        self.review(analysis, decision='accepted')
+        self.assertEqual(self.sign().status_code, 200)
+        self.assertEqual(self.write_report(impression='Changed').status_code, 400)      # signed is final
+        self.assertEqual(self.review(analysis, decision='rejected', note='late').status_code, 400)
+        self.assertEqual(self.sign().status_code, 400)
+        self.assertTrue(AuditLog.objects.filter(entity_type='ai_analysis.radiologyreport', action='status_change')
+                        .exists())
+
+    def test_report_permissions(self):
+        self.write_report()
+        for user, code in ((self.hep, 200), (self.surg, 200), (self.pat_user, 403), (self.billing, 403)):
+            with self.subTest(user=user.username):
+                self.as_(user)
+                self.assertEqual(self.client.get(self.report_url).status_code, code)
+        self.as_(self.hep)
+        self.assertEqual(self.client.put(self.report_url, {'impression': 'x'}, format='json').status_code, 403)
+        self.assertEqual(self.client.post(self.report_url + 'sign/').status_code, 403)
+        self.assertEqual(RadiologyReport.objects.get().radiologist, self.rad.staff_profile)
+
+
+class LoadTestCtCommandTests(AIAnalysisBase):
+    def test_loads_a_zip_with_the_patients_mrn(self):
+        from django.core.management import CommandError, call_command
+        from django.utils import timezone
+        from pydicom.uid import CTImageStorage
+
+        def ct_slice(number):
+            ds = pydicom.dcmread(io.BytesIO(tiny_dicom('1.2.3.300')))
+            ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = CTImageStorage
+            ds.PatientID, ds.StudyInstanceUID, ds.Modality, ds.InstanceNumber = 'HCC_002', '1.2.3.4', 'CT', number
+            ds.StudyDate = '19970926'
+            ds.Rows = ds.Columns = 2
+            ds.BitsAllocated = ds.BitsStored = 16
+            ds.HighBit, ds.PixelRepresentation, ds.SamplesPerPixel = 15, 0, 1
+            ds.PhotometricInterpretation = 'MONOCHROME2'
+            ds.PixelData = b'\0\1' * 4
+            ds['PixelData'].VR = 'OW'
+            out = io.BytesIO()
+            ds.save_as(out, enforce_file_format=True)
+            return out.getvalue()
+
+        source = f'{self.media}/test_ct.zip'
+        with zipfile.ZipFile(source, 'w') as zf:
+            for n in (1, 2):
+                zf.writestr(f'slice{n}.dcm', ct_slice(n))
+            zf.writestr('README.txt', 'not dicom')
+        out = io.StringIO()
+        call_command('load_test_ct', self.other.mrn, source, stdout=out, stderr=io.StringIO())
+        self.assertIn('Loaded 2 images', out.getvalue())
+        study = DicomStudy.objects.get(study_instance_uid='1.2.3.4')
+        self.assertEqual((study.patient, study.uploaded_by), (self.other, self.rad))
+        stored = pydicom.dcmread(study.instances.first().file.open('rb'), stop_before_pixels=True)
+        self.assertEqual(stored.PatientID, self.other.mrn)
+        self.assertEqual(study.study_date, timezone.localdate().strftime('%Y%m%d'))   # usable by the CDSS
+        with self.assertRaisesMessage(CommandError, 'No new DICOM images loaded'):   # the same files twice
+            call_command('load_test_ct', self.other.mrn, source, stdout=io.StringIO(), stderr=io.StringIO())
+        self.assertEqual(study.instances.count(), 2)
+
+
+class SimulateAiResultCommandTests(AIAnalysisBase):
+    """simulate_ai_result: a stand-in result that the review, report and CDSS treat like a real one."""
+
+    def simulate(self, *args):
+        from django.core.management import call_command
+        out = io.StringIO()
+        with self.captureOnCommitCallbacks(execute=True):
+            call_command('simulate_ai_result', self.other.mrn, *args, stdout=out)
+        return AIAnalysis.objects.get(study=self.study, ai_job_id='simulated')
+
+    def test_simulated_result_feeds_review_report_and_cdss(self):
+        analysis = self.simulate('--lesion', '62:VII')
+        self.assertEqual((analysis.status, analysis.review_status), ('completed', 'pending'))
+        self.assertEqual(analysis.series_instance_uid, SERIES)   # the biggest series
+        self.assertIn('SIMULATED', analysis.model_version)
+        self.assertEqual([l.ai_diameter_mm for l in analysis.lesions.all()], [Decimal('62.0')])
+        self.assertTrue(ClinicalAlert.objects.filter(patient=self.other, alert_type='review_needed',
+                                                     status='open').exists())
+
+        lesion = analysis.lesions.get()
+        self.as_(self.rad)
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(f'/api/ai/analyses/{analysis.pk}/review/', {
+                'decision': 'accepted', 'classifications': [{'lesion_id': lesion.pk, 'lirads_category': 'LR-5'}]},
+                format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.client.put(f'/api/ai/studies/{self.study.pk}/report/', {
+            'impression': 'HCC', 'vascular_invasion': 'absent', 'extrahepatic_spread': 'absent'}, format='json')
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(f'/api/ai/studies/{self.study.pk}/report/sign/')
+        self.assertEqual(r.status_code, 200, r.data)
+        assessment = CDSSAssessment.objects.get(patient=self.other, assessment_type='liver_assessment',
+                                                is_current=True)
+        self.assertEqual((assessment.milan_status, assessment.analysis_id), ('outside', analysis.pk))
+
+    def test_bad_input_is_refused(self):
+        from django.core.management import CommandError, call_command
+        with self.assertRaises(CommandError):
+            call_command('simulate_ai_result', 'NO-SUCH-MRN')
+        with self.assertRaises(CommandError):
+            call_command('simulate_ai_result', self.other.mrn, '--lesion', 'big')

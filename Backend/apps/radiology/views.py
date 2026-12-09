@@ -453,7 +453,7 @@ class DicomStudyListView(APIView):
 
 
 class DicomUploadView(APIView):
-    """POST /api/radiology/dicom-upload/ multipart {patient, imaging_order?, file}"""
+    """POST /api/radiology/dicom-upload/ multipart {patient?, imaging_order?, file}"""
 
     permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
     parser_classes = [MultiPartParser, FormParser]
@@ -462,19 +462,22 @@ class DicomUploadView(APIView):
     def post(self, request):
         patient_id = request.data.get("patient")
         uploaded = request.data.get("file")
-        if not patient_id:
+        unassigned = not patient_id
+        if unassigned and not getattr(settings, "DICOM_ALLOW_UNASSIGNED", False):
             raise ValidationError({"patient": "Choose the patient associated with this DICOM file."})
         if uploaded is None:
             raise ValidationError({"file": "Choose a DICOM file."})
         if uploaded.size > getattr(settings, "DICOM_UPLOAD_MAX_SIZE", 50 * 1024 * 1024):
             raise ValidationError({"file": "The DICOM file exceeds the 50 MB upload limit."})
 
-        try:
-            patient = Patient.objects.get(pk=int(patient_id))
-        except (Patient.DoesNotExist, TypeError, ValueError):
-            raise ValidationError({"patient": "Choose an existing patient."})
-        if not radiologist_may_access_patient(request.user, patient):
-            raise PermissionDenied("You can upload DICOM files only for a patient whose scan you acquired.")
+        patient = None
+        if not unassigned:
+            try:
+                patient = Patient.objects.get(pk=int(patient_id))
+            except (Patient.DoesNotExist, TypeError, ValueError):
+                raise ValidationError({"patient": "Choose an existing patient."})
+            if not radiologist_may_access_patient(request.user, patient):
+                raise PermissionDenied("You can upload DICOM files only for a patient whose scan you acquired.")
 
         imaging_order = None
         imaging_order_id = request.data.get("imaging_order")

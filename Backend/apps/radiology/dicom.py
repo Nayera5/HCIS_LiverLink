@@ -34,7 +34,7 @@ def parse_dicom(upload, patient):
         raise DicomValidationError("The DICOM file has no SOP Instance UID.")
 
     dicom_patient_id = text(ds, "PatientID")
-    if dicom_patient_id and dicom_patient_id not in {patient.mrn, str(patient.pk)}:
+    if patient is not None and dicom_patient_id and dicom_patient_id not in {patient.mrn, str(patient.pk)}:
         raise DicomValidationError(
             "The DICOM Patient ID does not match the selected LiverLink patient."
         )

@@ -42,6 +42,7 @@ urlpatterns = [
     path('api/transplant/', include('apps.transplant.urls')),
     # Radiology (module 7): imaging orders.
     path('api/radiology/', include('apps.radiology.urls')),
+    path('api/ai/', include('apps.ai_analysis.urls')),
     # Clinical decision support (module 10): assessments, alerts, thresholds.
     path('api/cdss/', include('apps.cdss.urls')),
     # Reporting & analytics (module 15): read-only reports with CSV/PDF export.

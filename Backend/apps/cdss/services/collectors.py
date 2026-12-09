@@ -1,19 +1,21 @@
 """
 Read the database into the engine's input dataclasses, and into a JSON snapshot that is stored with the
-assessment. Only data the rules use is read. Imaging (Milan, volumetry) is not available until Phase B.
+assessment. Only data the rules use is read. Imaging for Milan comes from the newest AI analysis the
+radiologist accepted or edited, and the report of the same study (Phase B). Donor volumetry is not built yet.
 """
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import date, timedelta
 
 from django.db.models import Q
 from django.utils.dateparse import parse_datetime
 
+from apps.ai_analysis.models import AIAnalysis, Lesion, RadiologyReport
 from apps.labs.models import LabOrder, LabResult, LabTest
 from apps.transplant.models import CaseDonor, ChecklistItem, TransplantCase
 
 from ..engine import units
 from ..engine.registry import default_thresholds
-from ..engine.types import ChecklistEntry, DonorInput, LabValue
+from ..engine.types import ChecklistEntry, DonorInput, LabValue, LesionInput, MilanInput
 from ..models import CDSSThreshold
 
 HISTORY_PER_TEST = 12           # results kept per CDSS test in the snapshot (trends, AFP history)
@@ -75,6 +77,61 @@ def dialysis_entry(current, override, now):
     return entry if entered and entered >= now - timedelta(days=DIALYSIS_VALID_DAYS) else None
 
 
+def _scan_date(study):
+    """Study date from the DICOM header (YYYYMMDD), else the upload date."""
+    try:
+        return date(int(study.study_date[:4]), int(study.study_date[4:6]), int(study.study_date[6:8]))
+    except (TypeError, ValueError):
+        return study.created_at.date()
+
+
+def collect_imaging(patient, now, thresholds):
+    """
+    Milan input from confirmed imaging. Returns (MilanInput, snapshot, analysis or None).
+    Only an analysis reviewed as accepted or edited is used (spec 4.23); rejected lesions are left out (4.24).
+    """
+    liver = AIAnalysis.objects.filter(study__patient=patient, analysis_type=AIAnalysis.AnalysisType.LIVER_LESION,
+                                      status=AIAnalysis.Status.COMPLETED)
+    awaiting = list(liver.filter(review_status=AIAnalysis.ReviewStatus.PENDING).order_by('pk')
+                    .values_list('pk', flat=True))
+    analysis = (liver.filter(review_status__in=[AIAnalysis.ReviewStatus.ACCEPTED, AIAnalysis.ReviewStatus.EDITED])
+                .select_related('study', 'reviewed_by__user').order_by('-reviewed_at', '-pk').first())
+    if analysis is None:
+        return (MilanInput(False, False, None, None, awaiting_review=awaiting),
+                {'available': False, 'awaiting_review': awaiting,
+                 'note': 'No AI liver analysis accepted or edited by a radiologist yet.'}, None)
+
+    report = RadiologyReport.objects.filter(study=analysis.study).first()
+    signed = report is not None and report.status == RadiologyReport.Status.SIGNED
+    lesions = [LesionInput(lesion.pk, lesion.lesion_no,
+                           float(lesion.confirmed_diameter_mm) if lesion.confirmed_diameter_mm is not None else None,
+                           lesion.counts_as_hcc, lesion.couinaud_segment)
+               for lesion in analysis.lesions.exclude(review_status=Lesion.ReviewStatus.REJECTED)]
+    scan_date = _scan_date(analysis.study)
+    age_days = (now.date() - scan_date).days
+    max_age = thresholds['imaging_max_age_days']
+    stale = (f'confirmed imaging from the last {max_age:g} days (newest reviewed scan is {age_days} days old)'
+             if age_days > max_age else '')
+    milan = MilanInput(True, signed, (report.vascular_invasion or None) if signed else None,
+                       (report.extrahepatic_spread or None) if signed else None, lesions,
+                       stale=stale, awaiting_review=awaiting)
+    snapshot = {
+        'available': True, 'analysis_id': analysis.pk, 'study_id': analysis.study_id,
+        'study_description': analysis.study.study_description, 'scan_date': scan_date, 'age_days': age_days,
+        'model_version': analysis.model_version, 'review_status': analysis.review_status,
+        'reviewed_by': analysis.reviewed_by.user.get_full_name() if analysis.reviewed_by else '',
+        'reviewed_at': analysis.reviewed_at, 'confirmed_liver_volume_ml': analysis.confirmed_liver_volume_ml,
+        'lesions': [asdict(lesion) for lesion in lesions],
+        'rejected_lesions': analysis.lesions.filter(review_status=Lesion.ReviewStatus.REJECTED).count(),
+        'report': None if report is None else {
+            'report_id': report.pk, 'status': report.status, 'signed_at': report.signed_at,
+            'lirads_category': report.lirads_category, 'impression': report.impression,
+            'vascular_invasion': report.vascular_invasion, 'extrahepatic_spread': report.extrahepatic_spread},
+        'awaiting_review': awaiting,
+    }
+    return milan, snapshot, analysis
+
+
 def _patient_basics(patient, today):
     return {'id': patient.pk, 'mrn': patient.mrn, 'sex': patient.sex, 'date_of_birth': patient.date_of_birth,
             'age': patient.age_on(today) if patient.date_of_birth else None, 'category': patient.category}
@@ -88,11 +145,13 @@ def collect_liver(patient, now, thresholds, current=None, dialysis=None):
     checklist = pending_checklist(patient)
     entry = dialysis_entry(current, dialysis, now)
     basics = _patient_basics(patient, now.date())
+    milan, imaging, analysis = collect_imaging(patient, now, thresholds)
     inputs = {
         'age': basics['age'], 'female': patient.sex == 'female', 'history': history,
         'afp_normal_max': float(afp_test) if afp_test is not None else None,
         'latest_abnormal': latest_abnormal, 'checklist': checklist,
-        'dialysis': entry['value'] if entry else None, 'milan': None,
+        'dialysis': entry['value'] if entry else None, 'milan': milan,
+        'analysis_id': analysis.pk if analysis else None,
     }
     snapshot = {
         'patient': basics,
@@ -104,7 +163,7 @@ def collect_liver(patient, now, thresholds, current=None, dialysis=None):
         'latest_abnormal': [asdict(v) for v in latest_abnormal],
         'checklist': [asdict(e) for e in checklist] if checklist is not None else None,
         'dialysis': entry,
-        'imaging': {'available': False, 'note': 'Imaging module not available yet (Phase B).'},
+        'imaging': imaging,
         'thresholds': thresholds,
     }
     return inputs, snapshot

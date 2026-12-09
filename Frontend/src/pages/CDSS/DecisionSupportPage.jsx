@@ -26,6 +26,46 @@ const DIALYSIS_OPTIONS = [
   { value: 'no', label: 'No' },
 ]
 
+const FINDING = { absent: 'Absent', present: 'Present', indeterminate: 'Indeterminate' }
+
+/** Confirmed imaging the Milan check used: the reviewed AI analysis and the study's report (from the snapshot). */
+function ImagingSummary({ imaging, patientId }) {
+  if (!imaging?.available) {
+    return (
+      <Panel title="Imaging">
+        <EmptyState icon={ScanIcon} title="No confirmed imaging">
+          {imaging?.awaiting_review?.length
+            ? `AI analysis ${imaging.awaiting_review.map((i) => `#${i}`).join(', ')} is waiting for radiologist review.`
+            : 'Milan needs an AI liver analysis reviewed by a radiologist and a signed report.'}
+        </EmptyState>
+      </Panel>
+    )
+  }
+  const report = imaging.report
+  return (
+    <Panel title="Imaging" subtitle={`Reviewed AI analysis #${imaging.analysis_id} · scan ${imaging.scan_date} (${imaging.age_days} days ago)`}
+      action={<Button as={Link} variant="secondary" size="sm" to={`/patients/${patientId}`}>Open imaging</Button>}>
+      <dl className="detail-list">
+        <div><dt>Review</dt><dd>{imaging.review_status} by {imaging.reviewed_by || '—'} · {formatDateTime(imaging.reviewed_at)}</dd></div>
+        <div><dt>Liver volume</dt><dd>{imaging.confirmed_liver_volume_ml ? `${formatNumber(imaging.confirmed_liver_volume_ml)} mL` : '—'}</dd></div>
+        <div><dt>Lesions used</dt><dd>{imaging.lesions.length
+          ? imaging.lesions.map((l) => `#${l.number}: ${l.diameter_mm ?? '?'} mm${l.segment ? ` (seg. ${l.segment})` : ''}${
+            l.counts_as_hcc === true ? ', HCC' : l.counts_as_hcc === false ? ', not HCC' : ', not classified'}`).join('; ')
+          : 'None'}{imaging.rejected_lesions ? ` · ${imaging.rejected_lesions} rejected by the radiologist` : ''}</dd></div>
+        <div><dt>Report</dt><dd>{report ? `${report.status}${report.signed_at ? ` ${formatDateTime(report.signed_at)}` : ''}` : 'Not written'}</dd></div>
+        {report && (
+          <>
+            <div><dt>Impression</dt><dd>{report.impression || '—'}{report.lirads_category && ` (${report.lirads_category})`}</dd></div>
+            <div><dt>Macrovascular invasion</dt><dd>{FINDING[report.vascular_invasion] || 'Not stated'}</dd></div>
+            <div><dt>Extrahepatic spread</dt><dd>{FINDING[report.extrahepatic_spread] || 'Not stated'}</dd></div>
+          </>
+        )}
+        <div><dt>Model</dt><dd>{imaging.model_version || '—'}</dd></div>
+      </dl>
+    </Panel>
+  )
+}
+
 function PatientHeader({ patient }) {
   const items = [
     ['MRN', patient.mrn],
@@ -271,11 +311,7 @@ export default function DecisionSupportPage() {
                     ? data.diagnoses.map((d) => `${d.icd10_code} ${d.description}`).join('; ') : 'None recorded'}</dd></div>
               </dl>
             </Panel>
-            <Panel title="Imaging">
-              <EmptyState icon={ScanIcon} title="Imaging not available yet">
-                Milan criteria and graft volumes need radiologist-confirmed imaging (next phase).
-              </EmptyState>
-            </Panel>
+            <ImagingSummary imaging={liver?.input_snapshot?.imaging} patientId={id} />
             {data.missing.length > 0 && (
               <Panel title="Missing items" subtitle="Inputs that are absent or out of date.">
                 <ul className="cdss-list">{data.missing.map((m) => <li key={m}>{m}</li>)}</ul>

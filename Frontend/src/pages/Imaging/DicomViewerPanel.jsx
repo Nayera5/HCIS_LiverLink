@@ -10,7 +10,7 @@ import { ScanIcon } from '../../components/ui/icons'
 import { formatDate } from '../../utils/format'
 import './Imaging.css'
 
-export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
+export default function DicomViewerPanel({ patientId, imagingOrderId = null, onUploaded }) {
   const { can } = useAuth()
   const [studies, setStudies] = useState(null)
   const [selected, setSelected] = useState(null)
@@ -18,6 +18,7 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
   const [error, setError] = useState('')
   const [flash, setFlash] = useState('')
   const [uploading, setUploading] = useState(false)
+  const [progress, setProgress] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState(null)
   const [zoom, setZoom] = useState(1)
@@ -74,22 +75,32 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
     reset()
   }
 
+  // A CT series is hundreds of files: they are sent one by one; a refused file does not stop the others.
   const upload = async (event) => {
-    const file = event.target.files?.[0]
-    if (!file) return
+    const files = Array.from(event.target.files || [])
+    if (files.length === 0) return
     setUploading(true)
     setError('')
     setFlash('')
-    try {
-      await uploadDicom(patientId, file, imagingOrderId)
-      setFlash('DICOM image uploaded and validated.')
-      await reload()
-    } catch (err) {
-      setError(getErrorMessage(err, 'Could not upload this DICOM file.'))
-    } finally {
-      setUploading(false)
-      event.target.value = ''
+    const failed = []
+    for (const [index, file] of files.entries()) {
+      setProgress(`${index + 1} / ${files.length}`)
+      try {
+        await uploadDicom(patientId, file, imagingOrderId)
+      } catch (err) {
+        failed.push(`${file.name}: ${getErrorMessage(err, 'refused')}`)
+      }
     }
+    const done = files.length - failed.length
+    if (done) setFlash(`${done} DICOM image${done === 1 ? '' : 's'} uploaded and validated.`)
+    if (failed.length) {
+      setError(`${failed.length} file(s) not uploaded. ${failed.slice(0, 3).join(' · ')}${failed.length > 3 ? ' …' : ''}`)
+    }
+    setUploading(false)
+    setProgress('')
+    event.target.value = ''
+    await reload()
+    if (done) onUploaded?.()
   }
 
   const removeInstance = async () => {
@@ -127,10 +138,10 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
       subtitle="Validated DICOM instances associated with this patient."
       action={can('imaging.manage') && (
         <>
-          <input ref={inputRef} type="file" accept=".dcm,application/dicom" hidden onChange={upload} />
+          <input ref={inputRef} type="file" accept=".dcm,application/dicom" multiple hidden onChange={upload} />
           <Button variant="primary" size="sm" disabled={uploading}
             onClick={() => inputRef.current?.click()}>
-            {uploading ? 'Uploading...' : 'Upload DICOM'}
+            {uploading ? `Uploading ${progress}…` : 'Upload DICOM files'}
           </Button>
         </>
       )}

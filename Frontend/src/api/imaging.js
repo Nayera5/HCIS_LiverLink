@@ -68,12 +68,13 @@ export function deleteScanSlot(id) {
 
 // --- DICOM studies (backend-mediated, credentials never reach the browser) ----------------
 export function listDicomStudies(patientId) {
+  if (patientId == null) return authRequest('/radiology/dicom-studies/unassigned/')
   return authRequest(`/radiology/patients/${patientId}/dicom-studies/`)
 }
 
 export async function uploadDicom(patientId, file, imagingOrderId) {
   const body = new FormData()
-  body.append('patient', patientId)
+  if (patientId != null) body.append('patient', patientId)
   body.append('file', file)
   if (imagingOrderId) body.append('imaging_order', imagingOrderId)
   return authRequest('/radiology/dicom-upload/', { method: 'POST', body })

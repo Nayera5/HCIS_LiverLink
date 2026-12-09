@@ -148,3 +148,53 @@
     max-height: 220px;
   }
 }
+
+/* ---------- AI liver analysis and report ---------- */
+.ai-study {
+  display: grid;
+  gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid var(--color-border);
+}
+.ai-study:first-of-type { border-top: 0; padding-top: 0; }
+.ai-study__title { margin: 0; font-size: 1rem; color: var(--color-text-strong); }
+.ai-muted { color: var(--color-text-muted); font-size: 0.875rem; font-weight: 400; }
+.ai-run {
+  display: grid;
+  grid-template-columns: minmax(220px, 420px) auto;
+  gap: 12px;
+  align-items: end;
+}
+.ai-card, .ai-report, .ai-review {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.ai-review { background: var(--color-surface-muted); }
+.ai-review h4 { margin: 0; }
+.ai-card__head, .ai-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+.ai-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 16px;
+  margin: 0;
+}
+.ai-facts dt { color: var(--color-text-muted); font-size: 0.8rem; }
+.ai-facts dd { margin: 0; color: var(--color-text-strong); }
+.ai-review__row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 12px;
+  align-items: end;
+}
+@media (max-width: 640px) {
+  .ai-run { grid-template-columns: 1fr; }
+}

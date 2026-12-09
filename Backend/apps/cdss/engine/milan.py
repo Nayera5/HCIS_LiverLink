@@ -5,7 +5,8 @@ one HCC up to 50 mm, or 2–3 HCCs each up to 30 mm, with no macrovascular invas
 RuleResult.status: pass = within, fail = outside; values['milan_status'] holds the model value.
 """
 from .registry import SOURCES
-from .types import CRITERIA_NOT_MET, FAIL, INDETERMINATE, NOT_APPLICABLE, PASS, WARNING, Flag, RuleResult
+from .types import (CRITERIA_NOT_MET, FAIL, INDETERMINATE, INFO, NOT_APPLICABLE, PASS, REVIEW_NEEDED, WARNING, Flag,
+                    RuleResult)
 
 SINGLE_MAX_MM = 50.0
 MULTIPLE_MAX_MM = 30.0
@@ -39,13 +40,23 @@ def evaluate_milan(inp):
         result.missing.append('confirmed imaging (imaging module not available yet)')
         return _finish(result, INDETERMINATE, 'No confirmed imaging data.')
 
-    # 1. Confirmed analysis and signed report
-    if not inp.has_confirmed_analysis:
+    # 0. AI results the radiologist has not reviewed yet (an alert; never used as values)
+    if inp.awaiting_review:
+        ids = ', '.join(f'#{i}' for i in inp.awaiting_review)
+        result.flags.append(Flag('AI_REVIEW', REVIEW_NEEDED, INFO, 'MILAN',
+                                 f'AI liver analysis {ids} is waiting for radiologist review.',
+                                 {'analysis_ids': list(inp.awaiting_review)}))
+
+    # 1. Confirmed analysis and signed report, recent enough
+    if inp.stale:
+        result.missing.append(inp.stale)
+    elif not inp.has_confirmed_analysis:
         result.missing.append('confirmed liver lesion analysis')
     if not inp.has_signed_report:
         result.missing.append('signed radiology report')
     if result.missing:
-        return _finish(result, INDETERMINATE, 'Imaging is not confirmed and signed.')
+        return _finish(result, INDETERMINATE, 'The confirmed imaging is too old.' if inp.stale
+                       else 'Imaging is not confirmed and signed.')
 
     result.explanation.extend(_describe(lesion) for lesion in inp.lesions)
     hcc = [lesion for lesion in inp.lesions if lesion.counts_as_hcc is True]

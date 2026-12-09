@@ -92,7 +92,8 @@ def run_liver(patient_id, trigger, *, dialysis=None, now=None):
         results = evaluate_liver(inputs, th, now)
         columns = {'meld_score': results['MELD'].values.get('meld'),
                    'meld_na_score': results['MELD'].values.get('meld_na'),
-                   'milan_status': results['MILAN'].values['milan_status']}
+                   'milan_status': results['MILAN'].values['milan_status'],
+                   'analysis_id': inputs['analysis_id']}
         recs = recommendations.for_liver(results['MELD'], results['MILAN'], results['AFP'])
         return _save(patient, T.LIVER, results, snapshot, columns, recs, trigger, now)
 
