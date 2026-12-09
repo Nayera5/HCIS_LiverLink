@@ -93,6 +93,13 @@ HL7_LISTEN_PORT = int(os.getenv('HL7_LISTEN_PORT', '2575'))
 # Tests switch this off to send inline.
 HL7_SEND_ASYNC = True
 
+# Orthanc DICOM PACS (module 7). Optional during local development; uploads remain
+# preserved locally and are retrievable through the authenticated Django API if unset.
+ORTHANC_URL = os.getenv('ORTHANC_URL', '').rstrip('/')
+ORTHANC_USERNAME = os.getenv('ORTHANC_USERNAME', '')
+ORTHANC_PASSWORD = os.getenv('ORTHANC_PASSWORD', '')
+DICOM_UPLOAD_MAX_SIZE = int(os.getenv('DICOM_UPLOAD_MAX_SIZE', str(50 * 1024 * 1024)))
+
 # Application definition
 
 INSTALLED_APPS = [

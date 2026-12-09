@@ -17,7 +17,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.accounts.audit import audit
-from apps.accounts.models import AuditLog
+from apps.accounts.models import AuditLog, Staff
+from apps.accounts.rbac import get_staff_profile
 from apps.accounts.permissions import HasCapability
 
 from .models import Diagnosis, Document, Encounter, Icd10Code, MedicalHistory, VitalSigns
@@ -60,6 +61,19 @@ class EMRViewSet(viewsets.ModelViewSet):
             if patient is None:
                 return qs.none()
             qs = qs.filter(**{self.patient_lookup: patient}, **self.released_filter)
+        elif user.is_authenticated:
+            staff = get_staff_profile(user)
+            if staff is not None and staff.job_title == Staff.JobTitle.RADIOLOGIST:
+                from apps.radiology.models import ImagingOrder
+
+                acquired_patient_ids = ImagingOrder.objects.filter(
+                    status=ImagingOrder.Status.ACQUIRED,
+                ).filter(
+                    Q(acquired_by=staff) | Q(appointments__imaging_slot__created_by=staff)
+                ).values_list("patient_id", flat=True)
+                qs = qs.filter(**{
+                    f"{self.patient_lookup}__pk__in": acquired_patient_ids,
+                })
         for param in self.filter_params:
             value = self.request.query_params.get(param)
             if value not in (None, ""):

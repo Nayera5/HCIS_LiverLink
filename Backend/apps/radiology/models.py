@@ -48,6 +48,11 @@ class ImagingOrder(models.Model):
         related_name="imaging_orders", db_column="encounter_id",
         help_text="Visit in which the scan was requested.",
     )
+    acquired_by = models.ForeignKey(
+        "accounts.Staff", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="acquired_imaging_orders", db_column="acquired_by",
+        help_text="Radiologist who acquired this imaging study.",
+    )
     ordered_by = models.ForeignKey(
         "accounts.Staff", on_delete=models.PROTECT,
         related_name="imaging_orders", db_column="ordered_by",
@@ -119,3 +124,79 @@ class ImagingSlot(models.Model):
 
     def __str__(self):
         return f"Scan slot {self.start_time:%Y-%m-%d %H:%M}"
+
+
+def dicom_upload_path(instance, filename):
+    patient_id = getattr(instance.study, "patient_id", None) if getattr(instance, "study", None) else None
+    owner = f"patient_{patient_id}" if patient_id else "unassigned"
+    safe_name = timezone.now().strftime("%Y%m%d_%H%M%S") + "_" + (filename or "image.dcm")
+    return f"dicom/{owner}/{timezone.now():%Y/%m}/{safe_name}"
+
+
+class DicomStudy(models.Model):
+    """DICOM study metadata associated with one existing LiverLink patient."""
+
+    study_id = models.AutoField(primary_key=True)
+    patient = models.ForeignKey(
+        "registry.Patient", on_delete=models.PROTECT,
+        related_name="dicom_studies", db_column="patient_id",
+    )
+    uploaded_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        related_name="uploaded_dicom_studies", db_column="uploaded_by",
+    )
+    imaging_order = models.ForeignKey(
+        ImagingOrder, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="dicom_studies",
+    )
+    study_instance_uid = models.CharField(max_length=64, blank=True)
+    study_description = models.CharField(max_length=255, blank=True)
+    study_date = models.CharField(max_length=16, blank=True)
+    modality = models.CharField(max_length=16, blank=True)
+    orthanc_study_id = models.CharField(max_length=64, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "radiology_dicom_study"
+        ordering = ["-created_at", "-study_id"]
+        indexes = [
+            models.Index(fields=["patient", "-created_at"], name="radiology_dstudy_patient_idx"),
+            models.Index(fields=["study_instance_uid"], name="radiology_dstudy_uid_idx"),
+        ]
+
+    def __str__(self):
+        return f"DICOM study {self.study_instance_uid or self.pk}"
+
+
+class DicomInstance(models.Model):
+    """One preserved DICOM instance and its Orthanc/PostgreSQL metadata."""
+
+    instance_id = models.AutoField(primary_key=True)
+    study = models.ForeignKey(
+        DicomStudy, on_delete=models.CASCADE,
+        related_name="instances", db_column="study_id",
+    )
+    file = models.FileField(upload_to=dicom_upload_path, max_length=500)
+    sop_instance_uid = models.CharField(max_length=64, blank=True)
+    series_instance_uid = models.CharField(max_length=64, blank=True)
+    series_description = models.CharField(max_length=255, blank=True)
+    instance_number = models.CharField(max_length=32, blank=True)
+    rows = models.PositiveIntegerField(null=True, blank=True)
+    columns = models.PositiveIntegerField(null=True, blank=True)
+    pixel_spacing = models.TextField(blank=True)
+    image_orientation_patient = models.TextField(blank=True)
+    image_position_patient = models.TextField(blank=True)
+    transfer_syntax_uid = models.CharField(max_length=64, blank=True)
+    orthanc_instance_id = models.CharField(max_length=64, blank=True)
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "radiology_dicom_instance"
+        ordering = ["instance_number", "instance_id"]
+        indexes = [
+            models.Index(fields=["study", "uploaded_at"], name="radiology_dinstance_study_idx"),
+            models.Index(fields=["sop_instance_uid"], name="radiology_dinstance_uid_idx"),
+        ]
+
+    def __str__(self):
+        return f"DICOM instance {self.sop_instance_uid or self.pk}"

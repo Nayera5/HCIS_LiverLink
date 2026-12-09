@@ -20,7 +20,7 @@ Radiology API (module 7), mounted at /api/radiology/. Capabilities (apps/account
 Orders are never edited or deleted: a wrong order is cancelled. Every write is audited (see services.py).
 """
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Prefetch
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
@@ -29,6 +29,9 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.conf import settings
+from django.http import FileResponse, HttpResponse
+from rest_framework.parsers import MultiPartParser, FormParser
 
 from apps.accounts.audit import audit
 from apps.accounts.models import AuditLog, Staff
@@ -40,6 +43,9 @@ from apps.scheduling.models import Appointment
 
 from . import services
 from .models import IMAGING_ROOM_NAMES, ImagingOrder, ImagingSlot
+from .models import DicomInstance, DicomStudy
+from apps.registry.models import Patient
+from .dicom import DicomValidationError, orthanc_upload, parse_dicom, preview_png
 from .serializers import (
     AvailableSlotSerializer, ImagingOrderCreateSerializer, ImagingOrderSerializer, ImagingOrderStatusSerializer,
     ImagingSlotSerializer, MyImagingOrderSerializer, ReasonSerializer, SlotBatchSerializer, SlotChoiceSerializer,
@@ -49,6 +55,19 @@ A = AuditLog.Action
 S = ImagingOrder.Status
 V = Appointment.Status
 SLOT_ENTITY = "radiology.imagingslot"
+
+
+def radiologist_may_access_patient(user, patient):
+    """Radiologists may view and upload only studies they acquired."""
+    staff = get_staff_profile(user)
+    if staff is None or staff.job_title != "radiologist":
+        return False
+    return ImagingOrder.objects.filter(
+        patient=patient,
+        status=ImagingOrder.Status.ACQUIRED,
+    ).filter(
+        Q(acquired_by=staff) | Q(appointments__imaging_slot__created_by=staff)
+    ).exists()
 
 
 def live_bookings(to_attr):
@@ -382,3 +401,233 @@ class ImagingSlotDetailView(APIView):
         slot.delete()
         audit(request, A.DELETE, SLOT_ENTITY, entity_id=pk)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class DicomStudyListView(APIView):
+    """GET /api/radiology/patients/<patient_id>/dicom-studies/"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, patient_id):
+        patient = get_object_or_404(Patient, pk=patient_id)
+        staff = get_staff_profile(request.user)
+        if staff is not None and staff.job_title == "radiologist":
+            if not radiologist_may_access_patient(request.user, patient):
+                raise PermissionDenied("You cannot access DICOM studies outside the scans you acquired.")
+        elif has_capability(request.user, "imaging.view"):
+            pass
+        elif has_capability(request.user, "self.imaging_orders") and patient.user_id == request.user.pk:
+            pass
+        else:
+            raise PermissionDenied("You cannot access this patient's imaging studies.")
+
+        studies = DicomStudy.objects.filter(patient=patient).prefetch_related("instances")
+        rows = []
+        for study in studies:
+            instances = [
+                {
+                    "instance_id": item.instance_id,
+                    "sop_instance_uid": item.sop_instance_uid,
+                    "series_instance_uid": item.series_instance_uid,
+                    "series_description": item.series_description,
+                    "instance_number": item.instance_number,
+                    "rows": item.rows,
+                    "columns": item.columns,
+                    "transfer_syntax_uid": item.transfer_syntax_uid,
+                    "preview_url": f"/api/radiology/dicom-instances/{item.instance_id}/preview/",
+                    "download_url": f"/api/radiology/dicom-instances/{item.instance_id}/download/",
+                }
+                for item in study.instances.all()
+            ]
+            rows.append({
+                "study_id": study.study_id,
+                "study_instance_uid": study.study_instance_uid,
+                "study_description": study.study_description,
+                "study_date": study.study_date,
+                "modality": study.modality,
+                "orthanc_study_id": study.orthanc_study_id,
+                "created_at": study.created_at,
+                "instances": instances,
+            })
+        return Response(rows)
+
+
+class DicomUploadView(APIView):
+    """POST /api/radiology/dicom-upload/ multipart {patient, imaging_order?, file}"""
+
+    permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
+    parser_classes = [MultiPartParser, FormParser]
+
+    @transaction.atomic
+    def post(self, request):
+        patient_id = request.data.get("patient")
+        uploaded = request.data.get("file")
+        if not patient_id:
+            raise ValidationError({"patient": "Choose the patient associated with this DICOM file."})
+        if uploaded is None:
+            raise ValidationError({"file": "Choose a DICOM file."})
+        if uploaded.size > getattr(settings, "DICOM_UPLOAD_MAX_SIZE", 50 * 1024 * 1024):
+            raise ValidationError({"file": "The DICOM file exceeds the 50 MB upload limit."})
+
+        try:
+            patient = Patient.objects.get(pk=int(patient_id))
+        except (Patient.DoesNotExist, TypeError, ValueError):
+            raise ValidationError({"patient": "Choose an existing patient."})
+        if not radiologist_may_access_patient(request.user, patient):
+            raise PermissionDenied("You can upload DICOM files only for a patient whose scan you acquired.")
+
+        imaging_order = None
+        imaging_order_id = request.data.get("imaging_order")
+        if imaging_order_id:
+            try:
+                imaging_order = ImagingOrder.objects.get(pk=int(imaging_order_id), patient=patient)
+            except (ImagingOrder.DoesNotExist, TypeError, ValueError):
+                raise ValidationError({"imaging_order": "Choose an imaging order belonging to this patient."})
+            staff = get_staff_profile(request.user)
+            if staff is not None and staff.job_title == "radiologist":
+                owns_acquired_order = imaging_order.status == ImagingOrder.Status.ACQUIRED and (
+                    imaging_order.acquired_by_id == staff.pk
+                    or imaging_order.appointments.filter(
+                        imaging_slot__created_by=staff,
+                        status=Appointment.Status.COMPLETED,
+                    ).exists()
+                )
+                if not owns_acquired_order:
+                    raise PermissionDenied("You can upload DICOM files only for your acquired imaging order.")
+
+        file_bytes = uploaded.read()
+        if not file_bytes:
+            raise ValidationError({"file": "The uploaded DICOM file is empty."})
+
+        from django.core.files.base import ContentFile
+        from io import BytesIO
+        try:
+            dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
+            preview_png(dataset)
+            orthanc_study_id, orthanc_instance_id = orthanc_upload(file_bytes)
+            orthanc_study_id = orthanc_study_id or ""
+            orthanc_instance_id = orthanc_instance_id or ""
+        except DicomValidationError as exc:
+            raise ValidationError({"file": str(exc)})
+
+        if metadata["study_instance_uid"]:
+            study, _ = DicomStudy.objects.get_or_create(
+                patient=patient,
+                study_instance_uid=metadata["study_instance_uid"],
+                defaults={
+                    "uploaded_by": request.user,
+                    "imaging_order": imaging_order,
+                    "study_description": metadata["study_description"],
+                    "study_date": metadata["study_date"],
+                    "modality": metadata["modality"],
+                    "orthanc_study_id": orthanc_study_id,
+                },
+            )
+        else:
+            study = DicomStudy.objects.create(
+                patient=patient,
+                uploaded_by=request.user,
+                imaging_order=imaging_order,
+                study_description=metadata["study_description"],
+                study_date=metadata["study_date"],
+                modality=metadata["modality"],
+                orthanc_study_id=orthanc_study_id,
+            )
+
+        instance = DicomInstance(study=study)
+        instance.file.save(uploaded.name or "image.dcm", ContentFile(file_bytes), save=False)
+        for key in (
+            "series_instance_uid", "series_description", "instance_number", "rows", "columns",
+            "pixel_spacing", "image_orientation_patient", "image_position_patient",
+            "transfer_syntax_uid", "sop_instance_uid",
+        ):
+            setattr(instance, key, metadata[key])
+        instance.orthanc_instance_id = orthanc_instance_id or ""
+        instance.save()
+        audit(request, A.CREATE, "radiology.dicominstance", entity_id=instance.pk, patient=patient)
+        return Response({
+            "study_id": study.study_id,
+            "instance_id": instance.instance_id,
+            "detail": "DICOM image uploaded and validated.",
+        }, status=status.HTTP_201_CREATED)
+
+
+def dicom_instance_for_request(request, instance_id):
+    instance = get_object_or_404(
+        DicomInstance.objects.select_related("study__patient"),
+        pk=instance_id,
+    )
+    patient = instance.study.patient
+    staff = get_staff_profile(request.user)
+    if staff is not None and staff.job_title == "radiologist":
+        if radiologist_may_access_patient(request.user, patient):
+            return instance
+        raise PermissionDenied("You cannot access DICOM images outside the scans you acquired.")
+    if has_capability(request.user, "imaging.view"):
+        return instance
+    if has_capability(request.user, "self.imaging_orders") and patient.user_id == request.user.pk:
+        return instance
+    raise PermissionDenied("You cannot access this patient's DICOM images.")
+
+
+class DicomPreviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, instance_id):
+        instance = dicom_instance_for_request(request, instance_id)
+        try:
+            from pydicom import dcmread
+            instance.file.open("rb")
+            dataset = dcmread(instance.file)
+            png = preview_png(dataset)
+        except Exception as exc:
+            raise ValidationError({"detail": "The DICOM image could not be rendered."}) from exc
+        finally:
+            if instance.file.closed is False:
+                instance.file.close()
+        return HttpResponse(png, content_type="image/png")
+
+
+class DicomInstanceDeleteView(APIView):
+    """DELETE /api/radiology/dicom-instances/<instance_id>/ (radiologist: own acquired studies only)."""
+
+    permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
+
+    def delete(self, request, instance_id):
+        instance = dicom_instance_for_request(request, instance_id)
+        study = instance.study
+        staff = get_staff_profile(request.user)
+        owns_instance = (
+            study.uploaded_by_id == request.user.pk
+            or (study.imaging_order_id is not None and (
+                study.imaging_order.acquired_by_id == staff.pk
+                or study.imaging_order.appointments.filter(
+                    imaging_slot__created_by=staff,
+                ).exists()
+            ))
+        )
+        if not owns_instance:
+            raise PermissionDenied("You can remove only DICOM files you uploaded or acquired.")
+
+        patient = study.patient
+        instance_id_value = instance.pk
+        if instance.file:
+            instance.file.close()
+            instance.file.delete(save=False)
+        instance.delete()
+        if not study.instances.exists():
+            study.delete()
+        audit(request, A.DELETE, "radiology.dicominstance",
+              entity_id=instance_id_value, patient=patient)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class DicomDownloadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, instance_id):
+        instance = dicom_instance_for_request(request, instance_id)
+        instance.file.open("rb")
+        return FileResponse(instance.file, as_attachment=True,
+                            filename=f"dicom-instance-{instance.instance_id}.dcm",
+                            content_type="application/dicom")

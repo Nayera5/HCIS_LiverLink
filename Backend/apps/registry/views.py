@@ -23,9 +23,9 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from apps.accounts.audit import audit
-from apps.accounts.models import AuditLog
+from apps.accounts.models import AuditLog, Staff
 from apps.accounts.permissions import HasCapability
-from apps.accounts.rbac import SCHEDULABLE_TITLES, get_staff_profile
+from apps.accounts.rbac import get_staff_profile
 
 from .models import Patient
 from .serializers import (
@@ -54,9 +54,19 @@ def search_patients(qs, text):
 
 
 def patients_visible_to(user, queryset):
-    """Limit doctors to patients with an appointment assigned to their staff profile."""
+    """Apply role-specific patient visibility."""
     staff = get_staff_profile(user)
-    if staff is not None and staff.job_title in SCHEDULABLE_TITLES:
+    if staff is not None and staff.job_title == Staff.JobTitle.RADIOLOGIST:
+        from apps.radiology.models import ImagingOrder
+
+        acquired_patient_ids = (
+            ImagingOrder.objects.filter(status=ImagingOrder.Status.ACQUIRED)
+            .filter(Q(acquired_by=staff) | Q(appointments__imaging_slot__created_by=staff))
+            .values_list("patient_id", flat=True)
+        )
+        return queryset.filter(pk__in=acquired_patient_ids).distinct()
+    treating_doctor_titles = {Staff.JobTitle.HEPATOLOGIST, Staff.JobTitle.TRANSPLANT_SURGEON}
+    if staff is not None and staff.job_title in treating_doctor_titles:
         return queryset.filter(appointments__staff=staff).distinct()
     return queryset
 
