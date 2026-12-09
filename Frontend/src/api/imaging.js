@@ -80,8 +80,25 @@ export async function uploadDicom(patientId, file, imagingOrderId) {
   return authRequest('/radiology/dicom-upload/', { method: 'POST', body })
 }
 
-export async function fetchDicomPreview(instanceId) {
-  const response = await authFetch(`/radiology/dicom-instances/${instanceId}/preview/`)
+// Viewer setup for one instance: default window, pixel range, presets, filters.
+export function fetchDicomInfo(instanceId) {
+  return authRequest(`/radiology/dicom-instances/${instanceId}/info/`)
+}
+
+// enhance: { wc, ww, filter, strength, invert } - all optional, applied server-side.
+export async function fetchDicomPreview(instanceId, enhance = {}) {
+  const params = new URLSearchParams()
+  if (enhance.wc != null && enhance.ww != null) {
+    params.set('wc', String(Math.round(enhance.wc)))
+    params.set('ww', String(Math.max(1, Math.round(enhance.ww))))
+  }
+  if (enhance.filter && enhance.filter !== 'none') {
+    params.set('filter', enhance.filter)
+    params.set('strength', String(enhance.strength ?? 0.5))
+  }
+  if (enhance.invert) params.set('invert', '1')
+  const query = params.toString()
+  const response = await authFetch(`/radiology/dicom-instances/${instanceId}/preview/${query ? `?${query}` : ''}`)
   if (!response.ok) {
     let detail = 'Could not render this DICOM image.'
     try {

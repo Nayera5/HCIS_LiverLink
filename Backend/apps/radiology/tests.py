@@ -7,9 +7,9 @@ from unittest import mock
 import numpy as np
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
-from django.test import override_settings
+from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
-from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from apps.accounts.models import AuditLog
@@ -20,7 +20,7 @@ from apps.notifications.tasks import send_appointment_reminders
 from apps.registry.test_api import PatientAPITestBase
 from apps.scheduling.models import Appointment
 
-from . import services
+from . import enhance, services
 from .models import DicomInstance, ImagingOrder, ImagingSlot
 
 URL = "/api/radiology/orders/"
@@ -820,3 +820,100 @@ class DicomUploadTests(RadiologyTestBase):
             self.assertEqual(upload_response.status_code, 403)
             list_response = self.client.get(f"/api/radiology/patients/{self.own.pk}/dicom-studies/")
             self.assertEqual(list_response.status_code, 403)
+
+
+
+class ImageEnhancementTests(SimpleTestCase):
+    """Windowing, smoothing, sharpening and noise reduction (apps/radiology/enhance.py)."""
+
+    def ct_slice(self):
+        ds = Dataset()
+        ds.RescaleSlope = 1
+        ds.RescaleIntercept = -1024
+        ds.WindowCenter = 40
+        ds.WindowWidth = 400
+        ds.PhotometricInterpretation = "MONOCHROME2"
+        return ds
+
+    def test_window_maps_center_to_mid_grey_and_clips_outside(self):
+        pixels = np.array([[-1000, 40, 1000]], dtype=np.float32)
+        out = enhance.apply_window(pixels, center=40, width=400)
+        self.assertEqual(out[0, 0], 0)
+        self.assertIn(out[0, 1], (127, 128))
+        self.assertEqual(out[0, 2], 255)
+        self.assertEqual(enhance.apply_window(pixels, 40, 400, invert=True)[0, 0], 255)
+
+    def test_default_window_uses_header_then_falls_back_to_range(self):
+        ds = self.ct_slice()
+        pixels = np.array([[0, 100]], dtype=np.float32)
+        self.assertEqual(enhance.default_window(ds, pixels), (40.0, 400.0))
+        del ds.WindowCenter
+        self.assertEqual(enhance.default_window(ds, pixels), (50.0, 100.0))
+
+    def test_filters_keep_shape_and_change_noise_as_expected(self):
+        rng = np.random.default_rng(0)
+        clean = np.zeros((64, 64), dtype=np.float32)
+        clean[:, 32:] = 200
+        noisy = clean + rng.normal(0, 20, clean.shape).astype(np.float32)
+        noise = lambda img: float(np.std(img[8:56, 4:24]))  # flat region
+
+        for name in ("gaussian", "median", "bilateral", "anisotropic"):
+            out = enhance.apply_filter(noisy, name, 0.7)
+            self.assertEqual(out.shape, noisy.shape, name)
+            self.assertLess(noise(out), noise(noisy) * 0.8, f"{name} should reduce noise")
+
+        sharpened = enhance.apply_filter(clean, "sharpen", 0.7)
+        self.assertGreater(np.ptp(sharpened), np.ptp(clean), "sharpening should boost the edge")
+        np.testing.assert_array_equal(enhance.apply_filter(noisy, "none"), noisy)
+        np.testing.assert_array_equal(enhance.apply_filter(noisy, "gaussian", 0), noisy)
+
+    def test_unknown_filter_is_rejected(self):
+        with self.assertRaises(enhance.EnhancementError):
+            enhance.apply_filter(np.zeros((4, 4), dtype=np.float32), "magic")
+
+
+class DicomEnhancementApiTests(DicomUploadTests):
+    def upload(self):
+        self.acquire_order(self.own)
+        upload = SimpleUploadedFile(
+            "synthetic.dcm", self.synthetic_dicom(self.own.mrn), content_type="application/dicom"
+        )
+        self.as_(self.rad)
+        response = self.client.post(
+            "/api/radiology/dicom-upload/",
+            {"patient": self.own.pk, "file": upload},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        return f"/api/radiology/dicom-instances/{response.data['instance_id']}"
+
+    def test_info_and_enhanced_preview(self):
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp(), ORTHANC_URL=""):
+            base = self.upload()
+            info = self.client.get(f"{base}/info/")
+            self.assertEqual(info.status_code, 200)
+            self.assertIn("default_window", info.data)
+            self.assertEqual(
+                list(info.data["presets"]), ["liver", "vessels", "abdomen", "lung", "bone"]
+            )
+            self.assertIn("anisotropic", info.data["filters"])
+
+            for query in (
+                "?wc=40&ww=400",
+                "?wc=30&ww=20&filter=gaussian&strength=0.8",
+                "?filter=sharpen&strength=1&invert=1",
+                "?filter=median", "?filter=bilateral", "?filter=anisotropic",
+            ):
+                response = self.client.get(f"{base}/preview/{query}")
+                self.assertEqual(response.status_code, 200, query)
+                self.assertEqual(response["Content-Type"], "image/png")
+
+            plain = self.client.get(f"{base}/preview/").content
+            narrow = self.client.get(f"{base}/preview/?wc=30&ww=20").content
+            self.assertNotEqual(plain, narrow, "window/level must change the rendered image")
+
+    def test_invalid_enhancement_params_are_rejected(self):
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp(), ORTHANC_URL=""):
+            base = self.upload()
+            for query in ("?wc=40", "?wc=abc&ww=10", "?wc=40&ww=0", "?filter=magic", "?strength=2"):
+                self.assertEqual(self.client.get(f"{base}/preview/{query}").status_code, 400, query)

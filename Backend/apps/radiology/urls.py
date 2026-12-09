@@ -8,6 +8,7 @@ urlpatterns = [
     path("dicom-studies/unassigned/", views.UnassignedDicomStudyListView.as_view(), name="unassigned_dicom_studies"),
     path("patients/<int:patient_id>/dicom-studies/", views.DicomStudyListView.as_view(), name="dicom_study_list"),
     path("dicom-instances/<int:instance_id>/preview/", views.DicomPreviewView.as_view(), name="dicom_preview"),
+    path("dicom-instances/<int:instance_id>/info/", views.DicomInfoView.as_view(), name="dicom_info"),
     path("dicom-instances/<int:instance_id>/download/", views.DicomDownloadView.as_view(), name="dicom_download"),
     path("dicom-instances/<int:instance_id>/", views.DicomInstanceDeleteView.as_view(), name="dicom_instance_delete"),
     path("orders/", views.ImagingOrderListCreateView.as_view(), name="imaging_order_list"),
