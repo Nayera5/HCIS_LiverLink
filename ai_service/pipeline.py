@@ -1,0 +1,315 @@
+"""
+One analysis job: CT in, masks and measurements out.
+
+    1. load the CT: a .zip of DICOM files (one series is picked) or a NIfTI file -> ct.nii.gz
+    2. TotalSegmentator, one task at a time in its own process (frees all memory after each task):
+         liver     task "total", roi_subset liver   -> liver mask
+         tumor     task "liver_vessels"             -> liver_tumor mask
+         segments  task "liver_segments" (optional) -> Couinaud segments I-VIII
+    3. measurements.find_lesions: clean-up, lesion count, volume, diameter, segment
+    4. outputs: liver.nii.gz, lesions.nii.gz (label n = lesion n), preview.png, result.json
+       and, for DICOM input, segmentation.dcm (DICOM SEG for the viewer: liver + one segment per lesion)
+"""
+import functools
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pydicom
+import SimpleITK as sitk
+
+import measurements
+
+MODEL_NAME = 'TotalSegmentator'
+
+
+class PipelineError(Exception):
+    """A problem with the input or a model run, reported to the caller as the job's error."""
+
+
+# --------------------------------------------------------------------------- settings
+
+@functools.cache
+def device():
+    import torch
+    return 'gpu' if torch.cuda.is_available() else 'cpu'
+
+
+def model_version():
+    from importlib.metadata import version
+    return f'{MODEL_NAME} {version("TotalSegmentator")}'
+
+
+# --------------------------------------------------------------------------- 1. input
+
+def _safe_extract(zip_path, target):
+    """Extract a zip, refusing members that would land outside `target` (zip slip)."""
+    target = Path(target).resolve()
+    with zipfile.ZipFile(zip_path) as zf:
+        for member in zf.infolist():
+            dest = (target / member.filename).resolve()
+            if target not in dest.parents and dest != target:
+                raise PipelineError(f'Unsafe path in zip: {member.filename}')
+        zf.extractall(target)
+
+
+def _ct_volumes(folder):
+    """All CT volumes under `folder`: {(series_uid, acquisition_number): (sorted file list, description)}.
+
+    Some series hold two scans of the same region (e.g. arterial and portal phase), told apart by
+    AcquisitionNumber; each becomes its own volume. Scout images (LOCALIZER) and non-CT files are skipped."""
+    found = {}
+    for path in Path(folder).rglob('*'):
+        if not path.is_file():
+            continue
+        try:
+            ds = pydicom.dcmread(path, stop_before_pixels=True)
+        except Exception:
+            continue  # not a DICOM file (e.g. a README in the zip)
+        if ds.get('Modality') != 'CT' or 'LOCALIZER' in ds.get('ImageType', []) or 'ImagePositionPatient' not in ds:
+            continue
+        key = (str(ds.SeriesInstanceUID), str(ds.get('AcquisitionNumber', '') or ''))
+        row, col = np.array(ds.ImageOrientationPatient[:3], float), np.array(ds.ImageOrientationPatient[3:], float)
+        position = float(np.dot(np.cross(row, col), np.array(ds.ImagePositionPatient, float)))  # along the slice normal
+        found.setdefault(key, ([], str(ds.get('SeriesDescription', ''))))[0].append((position, str(path)))
+
+    volumes = {}
+    for key, (slices, description) in found.items():
+        slices.sort()
+        positions = [round(pos, 2) for pos, _ in slices]
+        if len(set(positions)) != len(positions):
+            raise PipelineError(f'CT series {key[0]} (acquisition {key[1] or "-"}) has two slices at the same position.')
+        volumes[key] = ([path for _, path in slices], description)
+    return volumes
+
+
+def load_ct(input_path, work_dir, series_uid=None, acquisition_number=None):
+    """Write work_dir/ct.nii.gz and return (path, info about the input, DICOM file list or None).
+
+    Without series_uid / acquisition_number, the volume with the most slices is used (on a tie, the first
+    acquisition). The DICOM files stay in work_dir/dicom until the job ends: the DICOM SEG is built from them."""
+    input_path = Path(input_path)
+    ct_path = Path(work_dir) / 'ct.nii.gz'
+    name = input_path.name.lower()
+
+    if name.endswith('.nii') or name.endswith('.nii.gz'):
+        image = sitk.ReadImage(str(input_path))
+        info = {'type': 'nifti'}
+        files = None
+    elif name.endswith('.zip'):
+        dicom_dir = Path(work_dir) / 'dicom'
+        _safe_extract(input_path, dicom_dir)
+        volumes = _ct_volumes(dicom_dir)
+        choices = [key for key in volumes
+                   if (not series_uid or key[0] == series_uid) and (not acquisition_number or key[1] == acquisition_number)]
+        if not choices:
+            found = [f'series {uid}, acquisition {acq or "-"}' for uid, acq in volumes] or ['none']
+            raise PipelineError('No matching CT series in the zip. CT found: ' + '; '.join(found))
+        key = sorted(choices, key=lambda k: (-len(volumes[k][0]), k[1]))[0]
+        files, description = volumes[key]
+        reader = sitk.ImageSeriesReader()
+        reader.SetFileNames(files)  # sorted by position along the slice normal
+        image = reader.Execute()  # rescaled to Hounsfield units
+        info = {'type': 'dicom', 'series_uid': key[0], 'acquisition_number': key[1],
+                'series_description': description,
+                'other_ct_volumes': [{'series_uid': uid, 'acquisition_number': acq, 'slices': len(volumes[(uid, acq)][0])}
+                                     for uid, acq in volumes if (uid, acq) != key]}
+    else:
+        raise PipelineError('Send a .zip of DICOM files, a .nii or a .nii.gz file.')
+
+    if image.GetDimension() != 3:
+        raise PipelineError(f'Expected a 3D CT, got {image.GetDimension()} dimensions.')
+    sitk.WriteImage(image, str(ct_path))
+    info.update({'size_xyz': list(image.GetSize()), 'spacing_mm_xyz': [round(s, 3) for s in image.GetSpacing()]})
+    return ct_path, info, files
+
+
+# --------------------------------------------------------------------------- 2. model
+
+def _totalsegmentator_command():
+    exe = Path(sys.executable).parent / ('TotalSegmentator.exe' if os.name == 'nt' else 'TotalSegmentator')
+    return [str(exe)] if exe.exists() else ['TotalSegmentator']
+
+
+def run_task(ct_path, out_dir, task, fast=False, roi_subset=None):
+    """Run one TotalSegmentator task in a separate process."""
+    cmd = _totalsegmentator_command() + ['-i', str(ct_path), '-o', str(out_dir), '-ta', task, '-d', device(),
+                                         '--nr_thr_resamp', os.getenv('AI_RESAMPLE_THREADS', '1'),
+                                         '--nr_thr_saving', os.getenv('AI_SAVING_THREADS', '1')]
+    if roi_subset:
+        cmd += ['--roi_subset', *roi_subset]
+    if fast:
+        cmd.append('--fast')
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or '').strip().splitlines()[-15:]
+        raise PipelineError(f'TotalSegmentator task "{task}" failed:\n' + '\n'.join(tail))
+
+
+def _read_mask(path):
+    return sitk.GetArrayFromImage(sitk.ReadImage(str(path))) > 0
+
+
+def _segment_masks(folder):
+    """{1..8: mask} from the liver_segments output (file names end with the segment number)."""
+    masks = {}
+    for path in Path(folder).glob('*.nii.gz'):
+        match = re.search(r'(\d)\.nii\.gz$', path.name)
+        if match and 1 <= int(match.group(1)) <= 8:
+            masks[int(match.group(1))] = _read_mask(path)
+    return masks
+
+
+# --------------------------------------------------------------------------- 3-4. measure and save
+
+def _save_like(array, reference, path):
+    image = sitk.GetImageFromArray(array)
+    image.CopyInformation(reference)
+    sitk.WriteImage(image, str(path))
+
+
+def save_preview(ct, liver, label_map, lesions, path):
+    """PNG of the axial slice with the most tumor (or the middle of the liver): green liver, red lesions."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    tumor = label_map > 0
+    if tumor.any():
+        z = int(tumor.sum(axis=(1, 2)).argmax())
+    else:
+        liver_slices = np.flatnonzero(liver.any(axis=(1, 2)))
+        z = int(liver_slices[len(liver_slices) // 2]) if len(liver_slices) else ct.shape[0] // 2
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.imshow(np.clip(ct[z], -100, 250), cmap='gray')
+    if liver[z].any():
+        ax.contour(liver[z], colors='lime', linewidths=1)
+    if tumor[z].any():
+        ax.contour(tumor[z], colors='red', linewidths=1)
+    for lesion in lesions:
+        ys, xs = np.nonzero(label_map[z] == lesion['lesion_no'])
+        if len(xs):
+            ax.text(xs.mean(), ys.mean(), str(lesion['lesion_no']), color='yellow', fontsize=12, ha='center')
+    ax.set_title(f'Slice {z}: liver (green), lesions (red)')
+    ax.axis('off')
+    fig.savefig(path, bbox_inches='tight', dpi=100)
+    plt.close(fig)
+
+
+def write_dicom_seg(dicom_files, ct_image, liver, label_map, lesions, path):
+    """DICOM SEG for the viewer: segment 1 = liver, segment n+1 = lesion n.
+
+    Each DICOM file gets the mask slice at its own ImagePositionPatient, so the result does not
+    depend on file names, InstanceNumber or the slice order the viewer uses. Masks come from the
+    same grid as ct_image (read from these files), so rows and columns match the DICOM pixels."""
+    import highdicom as hd
+    from pydicom.sr.codedict import codes
+
+    sources = [pydicom.dcmread(f, stop_before_pixels=True) for f in dicom_files]
+    slice_of = [ct_image.TransformPhysicalPointToIndex([float(v) for v in ds.ImagePositionPatient])[2]
+                for ds in sources]
+    if sorted(slice_of) != list(range(liver.shape[0])):
+        raise PipelineError('DICOM slice positions do not match the CT volume; DICOM SEG not written.')
+
+    masks = [liver] + [label_map == lesion['lesion_no'] for lesion in lesions]
+    pixels = np.stack([np.stack([mask[z] for mask in masks], axis=-1) for z in slice_of])
+
+    algorithm = hd.AlgorithmIdentificationSequence(
+        name=MODEL_NAME, version=model_version().split()[-1], family=codes.cid7162.ArtificialIntelligence)
+
+    def segment(number, label, category, kind):
+        return hd.seg.SegmentDescription(
+            segment_number=number, segment_label=label, segmented_property_category=category,
+            segmented_property_type=kind, algorithm_type=hd.seg.SegmentAlgorithmTypeValues.AUTOMATIC,
+            algorithm_identification=algorithm)
+
+    descriptions = [segment(1, 'Liver', codes.SCT.Organ, codes.SCT.Liver)]
+    for lesion in lesions:
+        descriptions.append(segment(lesion['lesion_no'] + 1, f"Lesion {lesion['lesion_no']}",
+                                    codes.SCT.MorphologicallyAbnormalStructure, codes.SCT.Neoplasm))
+
+    seg = hd.seg.Segmentation(
+        source_images=sources, pixel_array=pixels, segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
+        segment_descriptions=descriptions, series_instance_uid=hd.UID(), series_number=900,
+        sop_instance_uid=hd.UID(), instance_number=1, manufacturer='LiverLink',
+        manufacturer_model_name='LiverLink AI service', software_versions=model_version(),
+        device_serial_number='none', series_description='AI liver and lesions (needs review)',
+        content_label='AI_LIVER', content_description='AI suggestion, needs radiologist review')
+    seg.save_as(str(path))
+
+
+def analyse(job_dir, input_path, series_uid=None, acquisition_number=None, include_segments=True, fast_liver=None,
+            min_diameter_mm=10.0, on_step=lambda step: None):
+    """Run the whole job. Returns the result dict (also saved as result.json by the caller).
+    The caller deletes job_dir/dicom afterwards."""
+    job_dir = Path(job_dir)
+    timings, warnings = {}, []
+    if fast_liver is None:
+        fast_liver = device() == 'cpu'  # on a CPU, the 3 mm liver model is much faster
+
+    def timed(step, fn, *args, **kwargs):
+        on_step(step)
+        start = time.perf_counter()
+        value = fn(*args, **kwargs)
+        timings[step] = round(time.perf_counter() - start, 1)
+        return value
+
+    ct_path, input_info, dicom_files = timed('preparing', load_ct, input_path, job_dir, series_uid, acquisition_number)
+
+    timed('liver', run_task, ct_path, job_dir / 'ts_liver', 'total', fast=fast_liver, roi_subset=['liver'])
+    timed('tumor', run_task, ct_path, job_dir / 'ts_tumor', 'liver_vessels')
+    segments_done = False
+    if include_segments:
+        try:
+            timed('segments', run_task, ct_path, job_dir / 'ts_segments', 'liver_segments')
+            segments_done = True
+        except PipelineError as exc:
+            warnings.append(f'Couinaud segments skipped: {exc}')
+
+    on_step('measuring')
+    start = time.perf_counter()
+    reference = sitk.ReadImage(str(ct_path))
+    spacing_zyx = tuple(reversed(reference.GetSpacing()))
+    liver = _read_mask(job_dir / 'ts_liver' / 'liver.nii.gz')
+    tumor_file = job_dir / 'ts_tumor' / 'liver_tumor.nii.gz'
+    tumor = _read_mask(tumor_file) if tumor_file.exists() else np.zeros_like(liver)
+    segment_masks = _segment_masks(job_dir / 'ts_segments') if segments_done else {}
+
+    lesions, label_map, removed = measurements.find_lesions(tumor, liver, spacing_zyx, segment_masks,
+                                                            min_diameter_mm=min_diameter_mm)
+    _save_like(liver.astype(np.uint8), reference, job_dir / 'liver.nii.gz')
+    _save_like(label_map, reference, job_dir / 'lesions.nii.gz')
+    save_preview(sitk.GetArrayFromImage(reference), liver, label_map, lesions, job_dir / 'preview.png')
+    timings['measuring'] = round(time.perf_counter() - start, 1)
+
+    if dicom_files:
+        try:
+            timed('dicom_seg', write_dicom_seg, dicom_files, reference, liver, label_map, lesions,
+                  job_dir / 'segmentation.dcm')
+        except Exception as exc:  # the measurements are still valid without the SEG file
+            warnings.append(f'DICOM SEG not written: {exc}')
+
+    for folder in ('ts_liver', 'ts_tumor', 'ts_segments'):  # keep only the combined outputs
+        shutil.rmtree(job_dir / folder, ignore_errors=True)
+
+    return {
+        'model_version': model_version(),
+        'device': device(),
+        'liver_model': '3 mm (fast)' if fast_liver else '1.5 mm (full)',
+        'input': input_info,
+        'liver_volume_ml': round(measurements.volume_ml(liver, spacing_zyx), 1),
+        'lesion_count': len(lesions),
+        'total_lesion_volume_ml': round(sum(l['volume_ml'] for l in lesions), 2),
+        'lesions': lesions,
+        'fragments_removed': removed,
+        'min_lesion_diameter_mm': min_diameter_mm,
+        'warnings': warnings,
+        'timings_s': timings,
+    }

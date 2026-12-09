@@ -1,0 +1,13 @@
+# AI image-analysis service (separate from the Django backend).
+# CPU-only PyTorch is installed first, from the PyTorch index (see README.md).
+TotalSegmentator>=2.4
+SimpleITK
+pydicom
+highdicom
+nibabel
+numpy
+scipy
+fastapi
+uvicorn
+python-multipart
+matplotlib

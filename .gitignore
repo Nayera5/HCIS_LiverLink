@@ -73,3 +73,6 @@ PRESCRIPTIONS_MODULE_NOTES.md
 # Project notes
 # =========================
 decisions.md
+
+# AI service: job folders (CT scans and masks)
+ai_service/data/

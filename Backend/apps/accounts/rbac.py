@@ -62,6 +62,11 @@ STAFF_CAPABILITIES = {
     'imaging.order': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
     'imaging.manage': frozenset({T.RADIOLOGIST}),
     'imaging.coordinate': frozenset({T.TRANSPLANT_COORDINATOR}),  # remind patients about their scan
+    # Clinical decision support (module 10): the CDSS suggests, the treating doctor decides.
+    # Super Admin sees no clinical content; it only maintains the rule thresholds.
+    'cdss.view': CLINICAL_READERS - {T.SUPER_ADMIN},
+    'cdss.run': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.manage_thresholds': frozenset({T.SUPER_ADMIN}),
     # Scheduling (module 3): doctors manage their own working hours; super admin manages anyone's.
     'schedules.manage_own': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON, T.RADIOLOGIST}),
     'schedules.manage_all': frozenset({T.SUPER_ADMIN}),
