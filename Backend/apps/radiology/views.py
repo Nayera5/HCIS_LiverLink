@@ -570,22 +570,82 @@ def dicom_instance_for_request(request, instance_id):
     raise PermissionDenied("You cannot access this patient's DICOM images.")
 
 
+def read_dicom_instance(instance):
+    from pydicom import dcmread
+
+    try:
+        instance.file.open("rb")
+        return dcmread(instance.file)
+    except Exception as exc:
+        raise ValidationError({"detail": "The DICOM image could not be read."}) from exc
+    finally:
+        if instance.file.closed is False:
+            instance.file.close()
+
+
+def enhancement_options(params):
+    """Parse ?wc=&ww=&filter=&strength=&invert= from the preview request."""
+    from .enhance import FILTERS
+
+    def number(key, low, high):
+        raw = params.get(key)
+        if raw in (None, ""):
+            return None
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValidationError({key: "Must be a number."})
+        if not (low <= value <= high):
+            raise ValidationError({key: f"Must be between {low} and {high}."})
+        return value
+
+    center = number("wc", -100000, 100000)
+    width = number("ww", 1, 200000)
+    if (center is None) != (width is None):
+        raise ValidationError({"detail": "Send both wc and ww, or neither."})
+    filter_name = params.get("filter") or "none"
+    if filter_name not in FILTERS:
+        raise ValidationError({"filter": f"Choose one of: {', '.join(FILTERS)}."})
+    strength = number("strength", 0, 1)
+    return {
+        "center": center,
+        "width": width,
+        "filter_name": filter_name,
+        "strength": 0.5 if strength is None else strength,
+        "invert": params.get("invert") in ("1", "true"),
+    }
+
+
 class DicomPreviewView(APIView):
+    """GET .../preview/?wc=40&ww=400&filter=gaussian&strength=0.5&invert=1 -> PNG."""
+
     permission_classes = [IsAuthenticated]
 
     def get(self, request, instance_id):
         instance = dicom_instance_for_request(request, instance_id)
+        options = enhancement_options(request.query_params)
+        dataset = read_dicom_instance(instance)
         try:
-            from pydicom import dcmread
-            instance.file.open("rb")
-            dataset = dcmread(instance.file)
-            png = preview_png(dataset)
+            png = preview_png(dataset, **options)
         except Exception as exc:
             raise ValidationError({"detail": "The DICOM image could not be rendered."}) from exc
-        finally:
-            if instance.file.closed is False:
-                instance.file.close()
         return HttpResponse(png, content_type="image/png")
+
+
+class DicomInfoView(APIView):
+    """GET .../info/ -> default window, pixel range, presets and filters for the viewer."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, instance_id):
+        from .enhance import EnhancementError, image_info
+
+        instance = dicom_instance_for_request(request, instance_id)
+        dataset = read_dicom_instance(instance)
+        try:
+            return Response(image_info(dataset))
+        except EnhancementError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
 
 
 class DicomInstanceDeleteView(APIView):

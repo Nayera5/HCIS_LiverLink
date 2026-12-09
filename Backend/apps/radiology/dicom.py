@@ -3,7 +3,6 @@ import json
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-import numpy as np
 from PIL import Image
 from pydicom import dcmread
 from pydicom.errors import InvalidDicomError
@@ -62,41 +61,14 @@ def parse_dicom(upload, patient):
     return ds, metadata
 
 
-def preview_png(ds):
+def preview_png(ds, **enhance_options):
+    """Render one slice to PNG. enhance_options: center, width, filter_name, strength, invert."""
+    from .enhance import EnhancementError, render
+
     try:
-        pixels = ds.pixel_array
-    except Exception as exc:
-        raise DicomValidationError(
-            "The DICOM pixel data cannot be decoded. A compressed codec may be required."
-        ) from exc
-
-    if getattr(pixels, "ndim", 0) != 2:
-        if getattr(pixels, "ndim", 0) == 3:
-            pixels = pixels[0]
-        else:
-            raise DicomValidationError("Only 2D DICOM images are supported.")
-
-    pixels = pixels.astype(np.float32)
-    slope = float(getattr(ds, "RescaleSlope", 1))
-    intercept = float(getattr(ds, "RescaleIntercept", 0))
-    pixels = pixels * slope + intercept
-
-    window_center = getattr(ds, "WindowCenter", None)
-    window_width = getattr(ds, "WindowWidth", None)
-    if window_center is not None and window_width is not None:
-        center = float(np.asarray(window_center).flat[0])
-        width = float(np.asarray(window_width).flat[0])
-        low = center - width / 2
-        high = center + width / 2
-    else:
-        low, high = float(pixels.min()), float(pixels.max())
-        if high <= low:
-            high = low + 1
-
-    pixels = np.clip((pixels - low) * 255.0 / (high - low), 0, 255)
-    pixels = pixels.astype(np.uint8)
-    if str(getattr(ds, "PhotometricInterpretation", "")).strip().upper() == "MONOCHROME1":
-        pixels = 255 - pixels
+        pixels = render(ds, **enhance_options)
+    except EnhancementError as exc:
+        raise DicomValidationError(str(exc)) from exc
 
     output = io.BytesIO()
     Image.fromarray(pixels, mode="L").save(output, format="PNG")

@@ -113,6 +113,40 @@
   margin-bottom: 8px;
 }
 
+.dicom-enhance {
+  align-items: end;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: grid;
+  gap: 10px 14px;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  margin-bottom: 8px;
+  padding: 10px 12px;
+}
+
+.dicom-enhance__field {
+  display: flex;
+  flex-direction: column;
+  font-size: 0.8rem;
+  gap: 4px;
+}
+
+.dicom-enhance__field span {
+  color: var(--muted);
+}
+
+.dicom-enhance__field select,
+.dicom-enhance__field input[type='range'] {
+  width: 100%;
+}
+
+.dicom-enhance__check {
+  align-items: center;
+  display: flex;
+  font-size: 0.85rem;
+  gap: 6px;
+}
+
 .dicom-canvas {
   align-items: center;
   background: #111;
@@ -121,6 +155,7 @@
   height: 420px;
   justify-content: center;
   overflow: hidden;
+  position: relative;
   touch-action: none;
   user-select: none;
 }
@@ -135,6 +170,23 @@
 
 .dicom-canvas--empty {
   color: #bbb;
+}
+
+.dicom-overlay {
+  color: #e8e8e8;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.75rem;
+  left: 10px;
+  pointer-events: none;
+  position: absolute;
+  text-shadow: 0 1px 2px #000;
+  top: 8px;
+}
+
+.dicom-overlay--hint {
+  bottom: 8px;
+  color: #9a9a9a;
+  top: auto;
 }
 
 @media (max-width: 560px) {
