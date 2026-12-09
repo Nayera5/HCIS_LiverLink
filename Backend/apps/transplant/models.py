@@ -17,33 +17,9 @@ from django.db import models, transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
-
-# ───────────────────────────────────────────────────────────────────────────
-# ABO compatibility helper
-# ───────────────────────────────────────────────────────────────────────────
-# For liver transplant, ABO (not Rh) determines compatibility.
-_ABO_MAP = {
-    'A+': 'A', 'A-': 'A',
-    'B+': 'B', 'B-': 'B',
-    'AB+': 'AB', 'AB-': 'AB',
-    'O+': 'O', 'O-': 'O',
-}
-# ABO rules: O → universal donor, AB → universal recipient, same type compat.
-_ABO_COMPAT = {
-    'O': {'A', 'B', 'AB', 'O'},
-    'A': {'A', 'AB'},
-    'B': {'B', 'AB'},
-    'AB': {'AB'},
-}
-
-
-def check_abo_compatibility(donor_blood, recipient_blood):
-    """Return True/False/None. None when either blood group is unknown."""
-    d = _ABO_MAP.get(donor_blood)
-    r = _ABO_MAP.get(recipient_blood)
-    if d is None or r is None:
-        return None
-    return r in _ABO_COMPAT.get(d, set())
+# ABO compatibility (Rh ignored). The single ABO table lives in the CDSS engine (pure Python);
+# re-exported here so existing imports keep working.
+from apps.cdss.engine.abo import check_abo_compatibility  # noqa: F401
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -173,6 +149,9 @@ class TransplantCase(models.Model):
 
         from apps.notifications import events  # module 14: case status updates
         events.case_stage_changed(self, old_status)
+
+        from apps.cdss.services import hooks  # module 10: missing-test checks depend on the stage
+        hooks.case_workup_changed(self)
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -384,6 +363,11 @@ class CommitteeDecision(models.Model):
     extra_tests = models.TextField(
         blank=True, default='',
         help_text='Additional tests requested by the committee.',
+    )
+    # Addition (CDSS spec §9): the current CDSS assessments shown when the decision was recorded.
+    cdss_assessment_ids = models.JSONField(
+        default=list, blank=True,
+        help_text='IDs of the CDSS assessments shown when the decision was recorded.',
     )
     created_at = models.DateTimeField(auto_now_add=True)
 

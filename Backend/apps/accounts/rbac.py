@@ -77,6 +77,14 @@ STAFF_CAPABILITIES = {
     'transplant.record_surgery': frozenset({T.TRANSPLANT_SURGEON}),
     'transplant.view_followup': CLINICAL_READERS - {T.RADIOLOGIST},
     'transplant.manage_followup': frozenset({T.TRANSPLANT_COORDINATOR, T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    # Clinical decision support (module 10). Super Admin edits thresholds only (no clinical content);
+    # the coordinator may acknowledge only missing-test alerts (checked per alert in apps/cdss/views.py).
+    'cdss.view': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON, T.RADIOLOGIST, T.TRANSPLANT_COORDINATOR}),
+    'cdss.run': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.decide': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.acknowledge': frozenset({T.HEPATOLOGIST, T.TRANSPLANT_SURGEON}),
+    'cdss.acknowledge_missing_test': frozenset({T.TRANSPLANT_COORDINATOR}),
+    'cdss.thresholds': frozenset({T.SUPER_ADMIN}),
     # Reporting & analytics (module 15). Super admin sees every report.
     'reports.patients': frozenset({T.SUPER_ADMIN, T.TRANSPLANT_COORDINATOR, T.HEPATOLOGIST}),
     'reports.financial': frozenset({T.SUPER_ADMIN, T.BILLING_ADMIN}),

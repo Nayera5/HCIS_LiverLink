@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, matchPath, useLocation, useNavigate } from 'react-router-dom'
+import { getAlertCount } from '../../api/cdss'
 import { getMyNotifications } from '../../api/notifications'
 import { useAuth } from '../../auth/authContext'
 import { displayName, initials, roleLine } from '../../auth/roles'
 import { useApi } from '../../hooks/useApi'
+import { usePolling } from '../../hooks/usePolling'
 import Button from '../ui/Button'
 import { ConfirmDialog } from '../ui/Feedback'
 import { BellIcon, CloseIcon, InfoIcon, LogOutIcon, MenuIcon, PlusIcon, SearchIcon } from '../ui/icons'
@@ -59,6 +61,19 @@ function PatientSearch() {
   )
 }
 
+const noCount = () => Promise.resolve(null)
+
+/** Count of clinical alerts needing attention, refreshed every minute and on each page change. */
+function useCdssAlertCount(enabled) {
+  const location = useLocation()
+  const { data, reload } = useApi(enabled ? getAlertCount : noCount)
+  usePolling(reload, 60000, enabled)
+  useEffect(() => {
+    if (enabled) reload()
+  }, [location.pathname, enabled, reload])
+  return data
+}
+
 function Logo() {
   return (
     <Link to="/" className="shell-logo" aria-label="LiverLink home">
@@ -82,6 +97,8 @@ export default function AppShell() {
   const [confirmSignOut, setConfirmSignOut] = useState(false)
 
   const sections = navigationFor(can, user?.job_title)
+  const alertCount = useCdssAlertCount(can('cdss.view'))
+  const badges = { cdssAlerts: alertCount }
   const primary = primaryActionFor(can)
   const current = sections
     .flatMap((section) => section.items)
@@ -107,7 +124,7 @@ export default function AppShell() {
             <div key={section.label} className="sidebar__section">
               <p className="sidebar__label">{section.label}</p>
               <ul>
-                {section.items.map(({ to, label, icon: Icon, end }) => (
+                {section.items.map(({ to, label, icon: Icon, end, badge }) => (
                   <li key={to}>
                     <NavLink
                       to={to}
@@ -117,6 +134,14 @@ export default function AppShell() {
                     >
                       <Icon size={18} />
                       <span>{label}</span>
+                      {badges[badge]?.count > 0 && (
+                        <span
+                          className={`sidebar__badge ${badges[badge].critical ? 'sidebar__badge--critical' : ''}`}
+                          aria-label={`${badges[badge].count} need attention`}
+                        >
+                          {badges[badge].count > 99 ? '99+' : badges[badge].count}
+                        </span>
+                      )}
                     </NavLink>
                   </li>
                 ))}

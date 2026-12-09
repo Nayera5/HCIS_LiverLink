@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from apps.accounts.audit import audit  # type: ignore
 from apps.accounts.models import AuditLog, Staff  # type: ignore
 from apps.accounts.rbac import get_staff_profile  # type: ignore
+from apps.cdss.services import hooks as cdss_hooks  # module 10: decision support
 from apps.scheduling.models import Appointment
 
 from .models import (
@@ -346,6 +347,7 @@ class CaseDonorListCreateView(PositiveIdMixin, generics.ListCreateAPIView):
             self.request, AuditLog.Action.CREATE, 'transplant.casedonor',
             entity_id=case_donor.pk, patient=case_donor.case.recipient,
         )
+        cdss_hooks.case_donor_changed(case_donor)
 
 
 class CaseDonorDetailView(PositiveIdMixin, generics.RetrieveAPIView):
@@ -373,6 +375,7 @@ class CaseDonorStatusView(PositiveIdMixin, generics.GenericAPIView):
             request, AuditLog.Action.STATUS_CHANGE, 'transplant.casedonor',
             entity_id=cd.pk, patient=cd.case.recipient,
         )
+        cdss_hooks.case_donor_changed(cd)
         return Response(CaseDonorSerializer(cd).data)
 
 
@@ -424,6 +427,7 @@ class ChecklistItemListCreateView(PositiveIdMixin, generics.ListCreateAPIView):
             self.request, AuditLog.Action.CREATE, 'transplant.checklistitem',
             entity_id=item.pk, patient=item.patient,
         )
+        cdss_hooks.checklist_item_changed(item)
 
 
 class ChecklistItemDetailView(PositiveIdMixin, generics.RetrieveUpdateDestroyAPIView):
@@ -439,12 +443,14 @@ class ChecklistItemDetailView(PositiveIdMixin, generics.RetrieveUpdateDestroyAPI
             self.request, AuditLog.Action.UPDATE, 'transplant.checklistitem',
             entity_id=item.pk, patient=item.patient,
         )
+        cdss_hooks.checklist_item_changed(item)
 
     def perform_destroy(self, instance):
         audit(
             self.request, AuditLog.Action.DELETE, 'transplant.checklistitem',
             entity_id=instance.pk, patient=instance.patient,
         )
+        cdss_hooks.checklist_item_changed(instance)
         instance.delete()
 
 
@@ -472,6 +478,7 @@ class ChecklistItemStatusView(PositiveIdMixin, generics.GenericAPIView):
             request, AuditLog.Action.STATUS_CHANGE, 'transplant.checklistitem',
             entity_id=item.pk, patient=item.patient,
         )
+        cdss_hooks.checklist_item_changed(item)
         return Response(ChecklistItemSerializer(item).data)
 
 
@@ -506,6 +513,9 @@ class CommitteeDecisionListCreateView(PositiveIdMixin, generics.ListCreateAPIVie
         )
         serializer.is_valid(raise_exception=True)
         decision = serializer.save()
+        # CDSS spec §9: keep which decision-support assessments the committee had in front of it.
+        decision.cdss_assessment_ids = cdss_hooks.current_assessment_ids(decision.case)
+        decision.save(update_fields=['cdss_assessment_ids'])
         audit(request, AuditLog.Action.CREATE, 'transplant.committeedecision',
               entity_id=decision.pk)
         return Response(
