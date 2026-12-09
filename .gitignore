@@ -9,8 +9,12 @@ __pycache__/
 
 # Virtual Environments
 venv/
+venv*/
 .venv/
+.venv*/
 env/
+virtualenv/
+virtualenv*/
 
 # Environment Variables / Secrets
 .env
