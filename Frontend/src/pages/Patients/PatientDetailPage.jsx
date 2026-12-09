@@ -3,7 +3,6 @@ import { Link, useLocation, useParams } from 'react-router-dom'
 import { getErrorMessage } from '../../api/auth'
 import { changePatientCategory, getPatient, updatePatient } from '../../api/patients'
 import { useAuth } from '../../auth/authContext'
-import { JOB_TITLE_LABELS } from '../../auth/roles'
 import Alert from '../../components/ui/Alert'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
@@ -12,8 +11,9 @@ import PageHeader from '../../components/ui/PageHeader'
 import Panel from '../../components/ui/Panel'
 import SelectField from '../../components/ui/SelectField'
 import { useApi } from '../../hooks/useApi'
-import { formatDate, formatDateTime } from '../../utils/format'
+import { formatDate } from '../../utils/format'
 import ConsentsPanel from '../Consents/ConsentsPanel'
+import DicomViewerPanel from '../Imaging/DicomViewerPanel'
 import PatientForm from './PatientForm'
 import { ageSex, CATEGORY_LABELS, CATEGORY_OPTIONS, categoryBadge, patientName } from './patientDisplay'
 import './Patients.css'
@@ -83,7 +83,8 @@ export default function PatientDetailPage() {
 
   const canEdit = can('patients.edit')
   const canChangeCategory = can('patients.change_category')
-  const canViewConsents = can('consents.view') // not Super Admin or Billing Admin
+  const isRadiologist = can('imaging.manage')
+  const canViewConsents = can('consents.view') && !isRadiologist
 
   const save = async (payload) => {
     const updated = await updatePatient(patient.id, payload)
@@ -100,10 +101,10 @@ export default function PatientDetailPage() {
         title={patientName(patient)}
         actions={!editing && (canEdit || can('emr.view') || can('appointments.view')) && (
           <>
-            {can('emr.view') && (
+            {can('emr.view') && !can('imaging.manage') && (
               <Button as={Link} to={`/patients/${patient.id}/medical-record`}>Open medical record</Button>
             )}
-            {can('appointments.view') && (
+            {can('appointments.view') && !can('imaging.manage') && (
               <Button variant="secondary" as={Link} to={`/appointments?patient=${patient.id}&view=week&staff=all`}>
                 Appointments
               </Button>
@@ -176,23 +177,10 @@ export default function PatientDetailPage() {
                   }} />
               )}
               {canViewConsents && <ConsentsPanel patient={patient} />}
-              <Panel title="Registration">
-                <dl className="detail-list">
-                  <div>
-                    <dt>Registered by</dt>
-                    <dd>
-                      {patient.registered_by
-                        ? `${patient.registered_by.name} (${JOB_TITLE_LABELS[patient.registered_by.job_title] || patient.registered_by.job_title})`
-                        : patient.has_account ? 'Self-registered (portal)' : '—'}
-                    </dd>
-                  </div>
-                  <div><dt>Registered on</dt><dd>{formatDateTime(patient.created_at)}</dd></div>
-                  <div><dt>Last updated</dt><dd>{formatDateTime(patient.updated_at)}</dd></div>
-                </dl>
-              </Panel>
             </div>
           </div>
         )}
+        {!editing && can('imaging.view') && <DicomViewerPanel patientId={patient.id} />}
       </div>
     </>
   )

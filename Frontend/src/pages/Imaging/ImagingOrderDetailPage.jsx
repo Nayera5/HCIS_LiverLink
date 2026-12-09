@@ -17,6 +17,7 @@ import { useApi } from '../../hooks/useApi'
 import { formatDateTime } from '../../utils/format'
 import { APPOINTMENT_STATUS, formatWhen } from '../Appointments/appointmentRules'
 import { ImagingStatusBadge, ScanSlotPicker } from './imagingParts'
+import DicomViewerPanel from './DicomViewerPanel'
 import { BOOKING_STATE, imagingActions } from './imagingRules'
 import '../Patients/Patients.css'
 import './Imaging.css'
@@ -141,7 +142,7 @@ export default function ImagingOrderDetailPage() {
           ),
         )} />
       <div className="patient-summary">
-        <Link className="patient-summary__mrn" to={`/patients/${order.patient}`}>{order.patient_name}</Link>
+        <span className="patient-summary__mrn">{order.patient_name}</span>
         <span className="muted-text">· {order.patient_mrn}</span>
         <ImagingStatusBadge status={order.status} />
       </div>
@@ -190,6 +191,9 @@ export default function ImagingOrderDetailPage() {
             </dl>
           </Panel>
         </div>
+        {order.status === 'acquired' && (
+          <DicomViewerPanel patientId={order.patient} imagingOrderId={order.imaging_order_id} />
+        )}
       </div>
 
       <ConfirmDialog open={Boolean(target)} title={dialog.title} confirmLabel={dialog.confirm} busy={busy}

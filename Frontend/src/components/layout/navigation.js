@@ -50,7 +50,10 @@ export const NAV_SECTIONS = [
         to: '/transplant', label: 'Transplant cases', icon: HeartPulseIcon, capability: 'transplant.view',
         excludeJobTitles: ['radiologist'],
       },
-      { to: '/followup', label: 'Follow-up', icon: CheckCircleIcon, capability: 'transplant.view_followup' },
+      {
+        to: '/followup', label: 'Follow-up', icon: CheckCircleIcon,
+        capability: 'transplant.view_followup', excludeJobTitles: ['radiologist'],
+      },
     ],
   },
   {
