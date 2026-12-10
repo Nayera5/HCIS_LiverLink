@@ -83,7 +83,12 @@ export function RuleCard({ rule, result, assessment, children }) {
             <>
               <span className="cdss-card__label">Thresholds used</span>
               <ul className="cdss-list">
-                {thresholds.map((t) => <li key={t.name}>{t.label}: {formatNumber(t.value, 3)}</li>)}
+                {thresholds.map((t) => (
+                  <li key={t.name}>
+                    {t.label}: {formatNumber(t.value, 3)}
+                    {t.name === 'lab_max_age_days' ? ' days' : ''}
+                  </li>
+                ))}
               </ul>
             </>
           )}

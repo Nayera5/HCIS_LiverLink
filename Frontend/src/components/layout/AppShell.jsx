@@ -67,7 +67,7 @@ const noCount = () => Promise.resolve(null)
 function useCdssAlertCount(enabled) {
   const location = useLocation()
   const { data, reload } = useApi(enabled ? getAlertCount : noCount)
-  usePolling(reload, 60000, enabled)
+  usePolling(reload, 1000, enabled)
   useEffect(() => {
     if (enabled) reload()
   }, [location.pathname, enabled, reload])
