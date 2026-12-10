@@ -14,6 +14,29 @@ class DicomValidationError(ValueError):
     pass
 
 
+class PatientIdMismatch(DicomValidationError):
+    """The file's Patient ID belongs to someone else; the radiologist may choose to relink it."""
+
+    def __init__(self, dicom_patient_id):
+        self.dicom_patient_id = dicom_patient_id
+        super().__init__(
+            f"The DICOM Patient ID ({dicom_patient_id}) does not match the selected LiverLink patient."
+        )
+
+
+def relink_to_patient(file_bytes, patient):
+    """Rewrite the file's Patient ID to the patient's MRN; returns (new bytes, old Patient ID)."""
+    try:
+        ds = dcmread(io.BytesIO(file_bytes))
+    except (InvalidDicomError, EOFError, OSError) as exc:
+        raise DicomValidationError("The uploaded file is not a readable DICOM dataset.") from exc
+    original = text(ds, "PatientID")
+    ds.PatientID = patient.mrn
+    output = io.BytesIO()
+    ds.save_as(output)
+    return output.getvalue(), original
+
+
 def text(ds, keyword, default=""):
     value = getattr(ds, keyword, default)
     if value is None:
@@ -34,9 +57,7 @@ def parse_dicom(upload, patient):
 
     dicom_patient_id = text(ds, "PatientID")
     if patient is not None and dicom_patient_id and dicom_patient_id not in {patient.mrn, str(patient.pk)}:
-        raise DicomValidationError(
-            "The DICOM Patient ID does not match the selected LiverLink patient."
-        )
+        raise PatientIdMismatch(dicom_patient_id)
 
     multi = ds.get("PixelData")
     if multi is None:

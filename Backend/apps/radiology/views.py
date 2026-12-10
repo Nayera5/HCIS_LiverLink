@@ -45,7 +45,9 @@ from . import services
 from .models import IMAGING_ROOM_NAMES, ImagingOrder, ImagingSlot
 from .models import DicomInstance, DicomStudy
 from apps.registry.models import Patient
-from .dicom import DicomValidationError, orthanc_upload, parse_dicom, preview_png
+from .dicom import (
+    DicomValidationError, PatientIdMismatch, orthanc_upload, parse_dicom, preview_png, relink_to_patient,
+)
 from .serializers import (
     AvailableSlotSerializer, ImagingOrderCreateSerializer, ImagingOrderSerializer, ImagingOrderStatusSerializer,
     ImagingSlotSerializer, MyImagingOrderSerializer, ReasonSerializer, SlotBatchSerializer, SlotChoiceSerializer,
@@ -403,6 +405,38 @@ class ImagingSlotDetailView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+def study_rows(studies):
+    studies = studies.prefetch_related("instances")
+    rows = []
+    for study in studies:
+        instances = [
+            {
+                "instance_id": item.instance_id,
+                "sop_instance_uid": item.sop_instance_uid,
+                "series_instance_uid": item.series_instance_uid,
+                "series_description": item.series_description,
+                "instance_number": item.instance_number,
+                "rows": item.rows,
+                "columns": item.columns,
+                "transfer_syntax_uid": item.transfer_syntax_uid,
+                "preview_url": f"/api/radiology/dicom-instances/{item.instance_id}/preview/",
+                "download_url": f"/api/radiology/dicom-instances/{item.instance_id}/download/",
+            }
+            for item in study.instances.all()
+        ]
+        rows.append({
+            "study_id": study.study_id,
+            "study_instance_uid": study.study_instance_uid,
+            "study_description": study.study_description,
+            "study_date": study.study_date,
+            "modality": study.modality,
+            "orthanc_study_id": study.orthanc_study_id,
+            "created_at": study.created_at,
+            "instances": instances,
+        })
+    return rows
+
+
 class DicomStudyListView(APIView):
     """GET /api/radiology/patients/<patient_id>/dicom-studies/"""
 
@@ -421,39 +455,30 @@ class DicomStudyListView(APIView):
         else:
             raise PermissionDenied("You cannot access this patient's imaging studies.")
 
-        studies = DicomStudy.objects.filter(patient=patient).prefetch_related("instances")
-        rows = []
-        for study in studies:
-            instances = [
-                {
-                    "instance_id": item.instance_id,
-                    "sop_instance_uid": item.sop_instance_uid,
-                    "series_instance_uid": item.series_instance_uid,
-                    "series_description": item.series_description,
-                    "instance_number": item.instance_number,
-                    "rows": item.rows,
-                    "columns": item.columns,
-                    "transfer_syntax_uid": item.transfer_syntax_uid,
-                    "preview_url": f"/api/radiology/dicom-instances/{item.instance_id}/preview/",
-                    "download_url": f"/api/radiology/dicom-instances/{item.instance_id}/download/",
-                }
-                for item in study.instances.all()
-            ]
-            rows.append({
-                "study_id": study.study_id,
-                "study_instance_uid": study.study_instance_uid,
-                "study_description": study.study_description,
-                "study_date": study.study_date,
-                "modality": study.modality,
-                "orthanc_study_id": study.orthanc_study_id,
-                "created_at": study.created_at,
-                "instances": instances,
-            })
-        return Response(rows)
+        return Response(study_rows(DicomStudy.objects.filter(patient=patient)))
+
+
+class UnassignedDicomStudyListView(APIView):
+    """GET /api/radiology/dicom-studies/unassigned/: the caller's uploads not yet tied to a patient.
+
+    Only used when DICOM_ALLOW_UNASSIGNED is on.
+    """
+
+    permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
+
+    def get(self, request):
+        if not getattr(settings, "DICOM_ALLOW_UNASSIGNED", False):
+            return Response([])
+        return Response(study_rows(DicomStudy.objects.filter(patient__isnull=True, uploaded_by=request.user)))
 
 
 class DicomUploadView(APIView):
-    """POST /api/radiology/dicom-upload/ multipart {patient?, imaging_order?, file}"""
+    """POST /api/radiology/dicom-upload/ multipart {patient?, imaging_order?, file, relink_patient?}
+
+    A file whose Patient ID belongs to someone else is refused (code patient_id_mismatch)
+    unless relink_patient=true: then its Patient ID is rewritten to the chosen patient's MRN
+    and the original ID is recorded in the audit log.
+    """
 
     permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
     parser_classes = [MultiPartParser, FormParser]
@@ -504,8 +529,20 @@ class DicomUploadView(APIView):
 
         from django.core.files.base import ContentFile
         from io import BytesIO
+        relink = str(request.data.get("relink_patient", "")).lower() in ("1", "true", "yes")
+        relinked_from = ""
         try:
-            dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
+            try:
+                dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
+            except PatientIdMismatch as exc:
+                if not relink:
+                    raise ValidationError({
+                        "file": str(exc),
+                        "code": "patient_id_mismatch",
+                        "dicom_patient_id": exc.dicom_patient_id,
+                    })
+                file_bytes, relinked_from = relink_to_patient(file_bytes, patient)
+                dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
             preview_png(dataset)
             orthanc_study_id, orthanc_instance_id = orthanc_upload(file_bytes)
             orthanc_study_id = orthanc_study_id or ""
@@ -547,10 +584,14 @@ class DicomUploadView(APIView):
             setattr(instance, key, metadata[key])
         instance.orthanc_instance_id = orthanc_instance_id or ""
         instance.save()
-        audit(request, A.CREATE, "radiology.dicominstance", entity_id=instance.pk, patient=patient)
+        audit(
+            request, A.CREATE, "radiology.dicominstance", entity_id=instance.pk, patient=patient,
+            reason=f"DICOM Patient ID {relinked_from} relinked to {patient.mrn}" if relinked_from else "",
+        )
         return Response({
             "study_id": study.study_id,
             "instance_id": instance.instance_id,
+            "relinked_from": relinked_from,
             "detail": "DICOM image uploaded and validated.",
         }, status=status.HTTP_201_CREATED)
 
@@ -561,6 +602,10 @@ def dicom_instance_for_request(request, instance_id):
         pk=instance_id,
     )
     patient = instance.study.patient
+    if patient is None:  # unassigned upload: only the radiologist who uploaded it
+        if instance.study.uploaded_by_id == request.user.pk:
+            return instance
+        raise PermissionDenied("This DICOM image is not linked to a patient.")
     staff = get_staff_profile(request.user)
     if staff is not None and staff.job_title == "radiologist":
         if radiologist_may_access_patient(request.user, patient):

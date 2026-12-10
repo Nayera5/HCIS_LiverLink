@@ -10,7 +10,7 @@ import { ScanIcon } from '../../components/ui/icons'
 import { formatDate } from '../../utils/format'
 import './Imaging.css'
 
-export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
+export default function DicomViewerPanel({ patientId, imagingOrderId = null,onUploaded = null }) {
   const PRESET_LABELS = { liver: 'Liver', vessels: 'Vessels (CTA)', abdomen: 'Abdomen', lung: 'Lung', bone: 'Bone' }
   const NO_ENHANCEMENT = { filter: 'none', strength: 0.5, invert: false }
   const PREVIEW_DELAY_MS = 200
@@ -155,11 +155,27 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
     setError('')
     setFlash('')
     const failed = []
+    let relink = null // asked once per batch: null = not asked yet
     for (const [index, file] of files.entries()) {
       setProgress(`${index + 1} / ${files.length}`)
       try {
-        await uploadDicom(patientId, file, imagingOrderId)
-      } catch (err) {
+        await uploadDicom(patientId, file, imagingOrderId, relink === true)
+      } catch (firstErr) {
+        let err = firstErr
+        if (err?.data?.code === 'patient_id_mismatch' && relink === null) {
+          relink = window.confirm(
+            `These DICOM files carry Patient ID "${err.data.dicom_patient_id}", not this patient's.\n\n` +
+            'Attach them to this patient anyway? Their Patient ID will be replaced with this patient\'s MRN.',
+          )
+          if (relink) {
+            try {
+              await uploadDicom(patientId, file, imagingOrderId, true)
+              continue
+            } catch (retryErr) {
+              err = retryErr
+            }
+          }
+        }
         failed.push(`${file.name}: ${getErrorMessage(err, 'refused')}`)
       }
     }

@@ -72,11 +72,14 @@ export function listDicomStudies(patientId) {
   return authRequest(`/radiology/patients/${patientId}/dicom-studies/`)
 }
 
-export async function uploadDicom(patientId, file, imagingOrderId) {
+// relinkPatient: accept a file whose DICOM Patient ID is someone else's; the server
+// rewrites it to the chosen patient's MRN (for test datasets such as HCC_002).
+export async function uploadDicom(patientId, file, imagingOrderId, relinkPatient = false) {
   const body = new FormData()
   if (patientId != null) body.append('patient', patientId)
   body.append('file', file)
   if (imagingOrderId) body.append('imaging_order', imagingOrderId)
+  if (relinkPatient) body.append('relink_patient', 'true')
   return authRequest('/radiology/dicom-upload/', { method: 'POST', body })
 }
 

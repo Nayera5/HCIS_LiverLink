@@ -792,6 +792,29 @@ class DicomUploadTests(RadiologyTestBase):
             )
             self.assertEqual(response.status_code, 400)
             self.assertIn("Patient ID", str(response.data))
+            self.assertEqual(response.data["code"], "patient_id_mismatch")
+            self.assertEqual(response.data["dicom_patient_id"], "DIFFERENT-MRN")
+
+    def test_mismatched_patient_id_is_relinked_when_asked(self):
+        from pydicom import dcmread
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            self.as_(self.rad)
+            self.acquire_order(self.own)
+            upload = SimpleUploadedFile(
+                "other.dcm", self.synthetic_dicom("HCC_002"), content_type="application/dicom",
+            )
+            response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": upload, "relink_patient": "true"},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertEqual(response.data["relinked_from"], "HCC_002")
+            instance = DicomInstance.objects.get(pk=response.data["instance_id"])
+            self.assertEqual(instance.study.patient, self.own)
+            with instance.file.open("rb") as stored:
+                self.assertEqual(dcmread(stored).PatientID, self.own.mrn)
 
     def test_upload_permission_and_cross_patient_preview_are_restricted(self):
         payload = self.synthetic_dicom(self.own.mrn)
