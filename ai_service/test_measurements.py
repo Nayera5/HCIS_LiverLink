@@ -28,6 +28,17 @@ class MeasurementTests(unittest.TestCase):
         self.assertAlmostEqual(measurements.volume_ml(cube, SPACING), 1.0)
         self.assertAlmostEqual(measurements.volume_ml(cube, (2.0, 1.0, 1.0)), 2.0)
 
+    def test_segment_volumes_are_clipped_to_the_liver(self):
+        right = np.zeros(self.shape, dtype=bool)
+        right[:, :, 60:] = True                           # reaches outside the liver: only the overlap counts
+        left = np.zeros(self.shape, dtype=bool)
+        left[5:55, 10:110, 10:60] = True
+        volumes = measurements.segment_volumes_ml({5: right, 2: left}, self.liver, SPACING)
+        self.assertEqual(list(volumes), ['II', 'V'])
+        self.assertAlmostEqual(volumes['II'], 250.0)      # 50 x 100 x 50 voxels of 1 mm³
+        self.assertAlmostEqual(volumes['V'], 250.0)
+        self.assertEqual(measurements.segment_volumes_ml({}, self.liver, SPACING), {})
+
     def test_diameter_of_sphere(self):
         ball = sphere(self.shape, (30, 60, 60), 10)       # diameter 21 voxels (pixel centres 20 apart + 1)
         self.assertAlmostEqual(measurements.longest_axial_diameter_mm(ball, SPACING), 21.0, delta=0.5)

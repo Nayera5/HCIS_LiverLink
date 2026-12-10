@@ -10,5 +10,6 @@ urlpatterns = [
     path('analyses/<int:pk>/', views.AnalysisDetailView.as_view(), name='ai_analysis_detail'),
     path('analyses/<int:pk>/refresh/', views.RefreshView.as_view(), name='ai_analysis_refresh'),
     path('analyses/<int:pk>/review/', views.ReviewView.as_view(), name='ai_analysis_review'),
+    path('analyses/<int:pk>/volumetry/', views.VolumetryView.as_view(), name='ai_analysis_volumetry'),
     path('analyses/<int:pk>/segmentation/', views.SegmentationView.as_view(), name='ai_analysis_segmentation'),
 ]

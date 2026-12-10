@@ -73,6 +73,15 @@ def couinaud_segment(lesion, segment_masks, max_grow=5):
     return None
 
 
+def segment_volumes_ml(segment_masks, liver, spacing):
+    """
+    Volume of each Couinaud segment inside the liver mask: {'I': mL, ..., 'VIII': mL}.
+    Used by LiverLink to propose a donor's graft and remnant volumes. Empty when there are no segments.
+    """
+    return {COUINAUD[n]: round(volume_ml(mask & liver, spacing), 1)
+            for n, mask in sorted(segment_masks.items()) if n in COUINAUD}
+
+
 def find_lesions(tumor, liver, spacing, segment_masks=None, min_diameter_mm=10.0, min_inside_liver=0.5):
     """
     Split the tumor mask into separate lesions and measure each one.

@@ -106,4 +106,5 @@ class DonorInput:
     recipient_blood_group: str | None
     recipient_weight_kg: float | None
     volumetry: VolumetryInput | None = None
-    imaging_available: bool = False     # False until the Phase B imaging models exist
+    imaging_available: bool = False     # True since donor volumetry exists (Phase B)
+    volumetry_missing: str = ''         # why a confirmed split is not used (e.g. too old); shown as the missing input

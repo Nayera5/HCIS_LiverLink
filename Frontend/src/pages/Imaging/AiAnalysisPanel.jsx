@@ -1,10 +1,11 @@
 // AI liver analysis and radiology report of each DICOM study of a patient (modules 9 and 7, spec 4.22–4.24).
 // Radiologist: run the AI on a CT series, review it (accept / edit / reject each lesion, LI-RADS category),
 // write and sign the report. Doctors read. The CDSS (Milan check) uses only reviewed results and a signed report.
+// Donors: after the review, the radiologist confirms the graft / remnant split (CDSS GRWR and remnant checks).
 import { useCallback, useEffect, useState } from 'react'
 import {
-  HCC_LIRADS, LIRADS, downloadSegmentation, getReport, getStudyAnalyses, refreshAnalysis, reviewAnalysis, runAnalysis,
-  saveReport, signReport,
+  GRAFT_TYPES, HCC_LIRADS, LIRADS, confirmVolumetry, downloadSegmentation, getReport, getStudyAnalyses, getVolumetry,
+  refreshAnalysis, reviewAnalysis, runAnalysis, saveReport, signReport,
 } from '../../api/ai'
 import { getErrorMessage } from '../../api/auth'
 import { listDicomStudies } from '../../api/imaging'
@@ -200,6 +201,124 @@ function AnalysisCard({ analysis, manage, signed, busy, act }) {
                 }
               }} />
           )}
+          {analysis.analysis_type === 'donor_volumetry' && (
+            reviewed && analysis.review_status !== 'rejected'
+              ? <DonorVolumetry key={analysis.reviewed_at} analysis={analysis} manage={manage} />
+              : <p className="ai-muted">Donor volumetry: review the AI result first, then confirm the graft split.</p>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+const graftLabel = (value) => GRAFT_TYPES.find((t) => t.value === value)?.label || value
+
+/**
+ * Donor graft / remnant split. The AI's Couinaud segment volumes give a proposal per graft type; the radiologist
+ * can change it and confirms. Remounted (key) after each review, because the confirmed liver volume may change.
+ */
+function DonorVolumetry({ analysis, manage }) {
+  const loader = useCallback(() => getVolumetry(analysis.analysis_id), [analysis.analysis_id])
+  const { data, error, reload } = useApi(loader)
+  const [form, setForm] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState(null)
+
+  if (error) return <Alert variant="error">{getErrorMessage(error, 'Could not load the donor volumetry.')}</Alert>
+  if (!data) return <LoadingBlock label="Loading donor volumetry" />
+
+  const total = Number(data.total_volume_ml)
+  const segments = Object.entries(data.segment_volumes_ml)
+  const confirmed = data.volumetry
+  const choose = (graftType, caseDonor) => {
+    const proposal = data.proposals[graftType]
+    setForm({
+      graft_type: graftType, case_donor: caseDonor ?? form?.case_donor ?? data.cases[0]?.case_donor ?? '',
+      graft: proposal ? String(Number(proposal.graft_volume_ml)) : '',
+      remnant: proposal ? String(Number(proposal.remnant_volume_ml)) : '',
+    })
+  }
+  const graft = Number(form?.graft)
+  const remnant = Number(form?.remnant)
+  const sumOff = form && form.graft !== '' && form.remnant !== '' && Math.abs(graft + remnant - total) > total * 0.02
+
+  const submit = async () => {
+    setBusy(true)
+    setMessage(null)
+    try {
+      await confirmVolumetry(analysis.analysis_id, {
+        graft_type: form.graft_type, graft_volume_ml: form.graft, remnant_volume_ml: form.remnant,
+        case_donor: data.cases.length > 1 ? Number(form.case_donor) : null,
+      })
+      setForm(null)
+      setMessage({ variant: 'success', text: 'Volumetry confirmed. The CDSS donor check (GRWR, remnant) was updated.' })
+      reload()
+    } catch (err) {
+      setMessage({ variant: 'error', text: getErrorMessage(err, 'Could not confirm the volumetry.') })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="ai-review">
+      <h4>Donor volumetry</h4>
+      <p className="ai-muted">The CDSS uses the confirmed split for the GRWR and remnant checks.</p>
+      {message && <Alert variant={message.variant}>{message.text}</Alert>}
+      {confirmed && (
+        <dl className="ai-facts">
+          <div><dt>Graft</dt><dd>{graftLabel(confirmed.graft_type)} · {ml(confirmed.graft_volume_ml)}</dd></div>
+          <div><dt>Remnant</dt><dd>{ml(confirmed.remnant_volume_ml)} ({Number(confirmed.remnant_percent)} %)</dd></div>
+          <div><dt>Total liver</dt><dd>{ml(confirmed.total_volume_ml)}</dd></div>
+          <div><dt>Confirmed by</dt><dd>{confirmed.confirmed_by_name} · {formatDateTime(confirmed.confirmed_at)} · case #{confirmed.case}</dd></div>
+        </dl>
+      )}
+      {data.outdated && (
+        <Alert variant="warning">The AI review changed after this split was confirmed. Confirm it again: until then the
+          CDSS does not use it.</Alert>
+      )}
+      {segments.length > 0 ? (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th scope="col">Segment</th>{segments.map(([name]) => <th key={name} scope="col">{name}</th>)}</tr></thead>
+            <tbody><tr><td>AI volume</td>{segments.map(([name, value]) => <td key={name}>{ml(value)}</td>)}</tr></tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="ai-muted">This AI run has no segment volumes: enter the graft and remnant volumes yourself.</p>
+      )}
+      {data.cases.length === 0 && <p className="ai-muted">Add this donor to a transplant case to confirm a volumetry.</p>}
+      {manage && data.cases.length > 0 && !form && (
+        <div className="ai-row">
+          <Button size="sm" variant="primary" onClick={() => choose(confirmed?.graft_type || GRAFT_TYPES[0].value)}>
+            {confirmed ? 'Change volumetry' : 'Confirm volumetry'}
+          </Button>
+        </div>
+      )}
+      {form && (
+        <>
+          <div className="ai-review__row">
+            <SelectField label="Graft type" value={form.graft_type} options={GRAFT_TYPES}
+              onChange={(e) => choose(e.target.value)} />
+            {data.cases.length > 1 && (
+              <SelectField label="Transplant case" value={String(form.case_donor)}
+                options={data.cases.map((c) => ({ value: String(c.case_donor),
+                  label: `Case #${c.case} · ${c.recipient_name} (${c.recipient_mrn})` }))}
+                onChange={(e) => setForm({ ...form, case_donor: e.target.value })} />
+            )}
+            <TextField label="Graft volume (mL)" type="number" min="0.1" step="0.1" value={form.graft}
+              onChange={(e) => setForm({ ...form, graft: e.target.value })} />
+            <TextField label="Remnant volume (mL)" type="number" min="0.1" step="0.1" value={form.remnant}
+              onChange={(e) => setForm({ ...form, remnant: e.target.value })}
+              hint={form.remnant !== '' && total ? `Remnant ${(remnant / total * 100).toFixed(1)} % of ${ml(total)}` : undefined} />
+          </div>
+          {sumOff && <Alert variant="warning">Graft + remnant must match the confirmed liver volume ({ml(total)}) within 2%.</Alert>}
+          <div className="ai-row">
+            <Button size="sm" variant="secondary" onClick={() => setForm(null)} disabled={busy}>Cancel</Button>
+            <Button size="sm" variant="primary" loading={busy} disabled={!form.graft || !form.remnant || sumOff}
+              onClick={submit}>Confirm volumetry</Button>
+          </div>
         </>
       )}
     </div>

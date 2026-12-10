@@ -191,6 +191,12 @@ class DonorTests(SimpleTestCase):
         self.assertEqual(r.status, 'indeterminate')
         self.assertIsNone(r.values['grwr_percent'])
         self.assertFalse(any(f.alert_type == 'missing_test' for f in r.flags))  # imaging not built yet
+        self.assertEqual(len(r.missing), len(set(r.missing)))   # volumetry listed once, not per check
+        # imaging exists but the confirmed split cannot be used: the reason is the missing input, with an alert
+        stale = evaluate_donor(donor_input(volumetry=None, imaging_available=True,
+                                           volumetry_missing='confirmed volumetry from the last 90 days'), TH)
+        self.assertIn('confirmed volumetry from the last 90 days', stale.missing)
+        self.assertTrue(any(f.alert_type == 'missing_test' for f in stale.flags))
 
     def test_invalid_volumes_rejected(self):
         bad = evaluate_donor(donor_input(graft=700, total=1500, remnant=600), TH)   # 1300 vs 1500

@@ -32,12 +32,14 @@ from apps.radiology.models import DicomStudy
 from apps.radiology.views import radiologist_may_access_patient
 
 from . import client, services
-from .models import AIAnalysis, RadiologyReport
-from .serializers import AIAnalysisSerializer, RadiologyReportSerializer, ReviewSerializer, RunSerializer
+from .models import AIAnalysis, RadiologyReport, VolumetryResult
+from .serializers import (AIAnalysisSerializer, RadiologyReportSerializer, ReviewSerializer, RunSerializer,
+                          VolumetryConfirmSerializer, VolumetrySerializer)
 
 A = AuditLog.Action
 ENTITY = 'ai_analysis.aianalysis'
 REPORT_ENTITY = 'ai_analysis.radiologyreport'
+VOLUMETRY_ENTITY = 'ai_analysis.volumetryresult'
 
 
 def check_patient_access(request, patient):
@@ -139,6 +141,53 @@ class ReviewView(APIView):
         except services.AnalysisError as exc:
             return bad_request(exc)
         return Response(AIAnalysisSerializer(analysis).data)
+
+
+class VolumetryView(APIView):
+    """
+    GET  /api/ai/analyses/<id>/volumetry/   AI segment volumes, the proposed split per graft type, the donor's
+                                            open cases and the confirmed split (imaging.view)
+    POST /api/ai/analyses/<id>/volumetry/   confirm {graft_type, graft_volume_ml, remnant_volume_ml, case_donor?}
+                                            (imaging.manage); the CDSS donor check re-runs
+    """
+
+    def get_permissions(self):
+        cap = 'imaging.view' if self.request.method == 'GET' else 'imaging.manage'
+        return [IsAuthenticated(), HasCapability(cap)()]
+
+    def payload(self, analysis):
+        volumetry = VolumetryResult.objects.filter(analysis=analysis).select_related(
+            'analysis', 'case_donor', 'confirmed_by__user').first()
+        cases = [{'case_donor': link.pk, 'case': link.case_id, 'recipient_name': link.case.recipient.full_name,
+                  'recipient_mrn': link.case.recipient.mrn, 'recipient_weight_kg': link.case.recipient.weight_kg}
+                 for link in services.open_case_donors(analysis.study.patient)]
+        return {**services.volumetry_proposal(analysis), 'analysis_id': analysis.pk,
+                'reviewed': analysis.review_status in ('accepted', 'edited'), 'cases': cases,
+                'volumetry': VolumetrySerializer(volumetry).data if volumetry else None,
+                'outdated': bool(volumetry) and services.volumetry_outdated(volumetry)}
+
+    def get(self, request, pk):
+        return Response(self.payload(analysis_for_request(request, pk)))
+
+    def post(self, request, pk):
+        analysis = analysis_for_request(request, pk)
+        data = VolumetryConfirmSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        existed = VolumetryResult.objects.filter(analysis=analysis).exists()
+        try:
+            with transaction.atomic():
+                volumetry = services.confirm_volumetry(analysis, get_staff_profile(request.user), v['graft_type'],
+                                                       v['graft_volume_ml'], v['remnant_volume_ml'], v['case_donor'])
+                audit(request, A.UPDATE if existed else A.CREATE, VOLUMETRY_ENTITY, entity_id=volumetry.pk,
+                      patient=analysis.study.patient,
+                      changes={'graft_type': volumetry.graft_type, 'total_volume_ml': str(volumetry.total_volume_ml),
+                               'graft_volume_ml': str(volumetry.graft_volume_ml),
+                               'remnant_volume_ml': str(volumetry.remnant_volume_ml),
+                               'case_donor': volumetry.case_donor_id})
+        except services.AnalysisError as exc:
+            return bad_request(exc)
+        return Response(self.payload(analysis))
 
 
 class SegmentationView(APIView):

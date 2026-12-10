@@ -1233,6 +1233,10 @@ Donor liver volumes calculated from CT: total liver, planned graft and the remna
 
 - Values must be confirmed before the donor suitability check.
 
+- The AI reports the volume of each Couinaud segment; the proposed split divides the confirmed liver volume in proportion to the segments of the graft type (right lobe V–VIII, left lobe II–IV, left lateral segment II–III; segment I stays with the donor). The radiologist may change it; graft + remnant must equal the total within 2 %.
+
+- A record exists only once confirmed; confirming the same analysis again replaces the values. The CDSS ignores it when the analysis was re-reviewed afterwards (rejected or a new liver volume) or the scan is older than the imaging age limit.
+
 ### Clinical Decision Support
 
 ## 4.26 CDSSAssessment
@@ -1249,7 +1253,7 @@ One run of the decision support rules: MELD, Milan criteria or donor suitability
 |--------|-------------------|---------------|---------|--------------|--------------------------------------------------------------------|-------------------------------------|
 | 1      | **assessment_id** | int           | **PK**  | Yes          | Unique ID of each CDSSAssessment record (generated automatically). |                                     |
 | 2      | *patient_id*      | int           | **FK**  | Yes          | Patient (or donor) this record belongs to.                         | → Patient.patient_id                |
-| 3      | *analysis_id*     | int           | **FK**  | No           | AI analysis used as input (if imaging-based).                      | → AIAnalysis.analysis_id. Added in Phase B, with the imaging models |
+| 3      | *analysis_id*     | int           | **FK**  | No           | AI analysis used as input (if imaging-based).                      | → AIAnalysis.analysis_id. Liver: the analysis used for Milan; donor: the analysis of the confirmed volumetry |
 | 4      | *case_id*         | int           | **FK**  | No           | Transplant case (for donor suitability checks).                    | → TransplantCase.case_id            |
 | 5      | assessment_type   | enum          |         | Yes          | Kind of CDSS assessment.                                           | liver_assessment, donor_suitability |
 | 6      | meld_score        | int           |         | No           | MELD score from bilirubin, INR and creatinine.                     |                                     |

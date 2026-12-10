@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from .models import LIRADS_CHOICES, AIAnalysis, Lesion, RadiologyReport
+from .models import LIRADS_CHOICES, AIAnalysis, Lesion, RadiologyReport, VolumetryResult
 
 
 class LesionSerializer(serializers.ModelSerializer):
@@ -79,6 +79,27 @@ class ReviewSerializer(serializers.Serializer):
             if len(ids) != len(set(ids)):
                 raise serializers.ValidationError({name: 'A lesion is listed twice.'})
         return data
+
+
+class VolumetrySerializer(serializers.ModelSerializer):
+    confirmed_by_name = serializers.SerializerMethodField()
+    case = serializers.IntegerField(source='case_donor.case_id', read_only=True)
+
+    class Meta:
+        model = VolumetryResult
+        fields = ['volumetry_id', 'analysis', 'case_donor', 'case', 'graft_type', 'total_volume_ml',
+                  'graft_volume_ml', 'remnant_volume_ml', 'remnant_percent', 'confirmed_by', 'confirmed_by_name',
+                  'confirmed_at']
+
+    def get_confirmed_by_name(self, obj):
+        return obj.confirmed_by.user.get_full_name() if obj.confirmed_by else ''
+
+
+class VolumetryConfirmSerializer(serializers.Serializer):
+    graft_type = serializers.ChoiceField(choices=VolumetryResult.GraftType.choices)
+    graft_volume_ml = serializers.DecimalField(max_digits=8, decimal_places=1, min_value=Decimal('0.1'))
+    remnant_volume_ml = serializers.DecimalField(max_digits=8, decimal_places=1, min_value=Decimal('0.1'))
+    case_donor = serializers.IntegerField(required=False, allow_null=True, default=None)
 
 
 class RadiologyReportSerializer(serializers.ModelSerializer):

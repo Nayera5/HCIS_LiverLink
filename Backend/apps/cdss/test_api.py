@@ -14,7 +14,7 @@ from apps.labs.models import LabResult
 from apps.radiology.models import ImagingOrder
 from apps.registry.models import Patient
 from apps.scheduling.models import Appointment
-from apps.transplant.models import TransplantCase
+from apps.transplant.models import CaseDonor, TransplantCase
 
 from .models import CDSSAssessment, CDSSThreshold, ClinicalAlert
 from .services import runner
@@ -170,6 +170,23 @@ class DecisionTests(CdssApiBase):
         runner.run_liver(self.patient.pk, 'test')
         r = self.as_(self.hep).post(self.url(), {'decision': 'accepted'}, format='json')
         self.assertEqual(r.status_code, 409)
+
+    def test_donor_assessment_can_be_viewed_and_decided_through_visible_recipient_case(self):
+        donor = make_patient(category='donor', first_name='Donor')
+        case = TransplantCase.objects.create(
+            recipient=self.patient,
+            referred_by=self.hep.staff_profile,
+            referral_date=timezone.localdate(),
+        )
+        case_donor = CaseDonor.objects.create(case=case, donor=donor)
+        assessment, _ = runner.run_donor(case_donor.pk, 'test')
+        client = self.as_(self.hep)
+
+        detail = client.get(f'/api/cdss/assessments/{assessment.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        response = client.post(self.url(assessment), {'decision': 'accepted'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['decision'], 'accepted')
 
 
 class AlertApiTests(CdssApiBase):

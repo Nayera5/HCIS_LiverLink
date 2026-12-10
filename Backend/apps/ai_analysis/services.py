@@ -6,10 +6,12 @@ AI analysis workflow:
                        check the job every AI_POLL_SECONDS, then save the result (save_result)
     refresh            check the job once more by hand (e.g. after a server restart stopped the thread)
     review             the radiologist accepts, edits or rejects; AI and confirmed values are both kept
+    volumetry_proposal / confirm_volumetry
+                       a donor's graft / remnant split from the AI segment volumes, confirmed by the radiologist
     save_report        the radiologist's report of a study (draft), sign_report makes it final
 
 Only analyses reviewed as accepted or edited may be used by the CDSS (spec 4.23). Every finished run, review
-and signed report re-runs the patient's CDSS liver assessment (Milan check).
+and signed report re-runs the patient's CDSS assessments (Milan check; donor GRWR and remnant).
 """
 import logging
 import tempfile
@@ -28,9 +30,11 @@ from django.utils import timezone
 
 from apps.cdss.services import hooks as cdss_hooks
 from apps.radiology.models import DicomInstance
+from apps.registry.models import Patient
+from apps.transplant.models import CaseDonor
 
 from . import client
-from .models import AIAnalysis, Lesion, RadiologyReport
+from .models import GRAFT_SEGMENTS, VOLUME_TOLERANCE, AIAnalysis, Lesion, RadiologyReport, VolumetryResult
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +72,9 @@ def request_analysis(study, staff, series_instance_uid, acquisition_number=''):
                                  status__in=[S.QUEUED, S.RUNNING]).exists():
         raise AnalysisError('An AI analysis of this series is already running.')
 
-    analysis = AIAnalysis.objects.create(study=study, series_instance_uid=series_instance_uid,
+    kind = (AIAnalysis.AnalysisType.DONOR_VOLUMETRY if study.patient.category == Patient.Category.DONOR
+            else AIAnalysis.AnalysisType.LIVER_LESION)
+    analysis = AIAnalysis.objects.create(study=study, series_instance_uid=series_instance_uid, analysis_type=kind,
                                          acquisition_number=acquisition_number, requested_by=staff)
     if settings.AI_ANALYSIS_ASYNC:
         transaction.on_commit(lambda: threading.Thread(
@@ -229,6 +235,76 @@ def review(analysis, staff, decision, confirmed_liver_volume_ml=None, lesions=()
     analysis.save()
     cdss_hooks.imaging_changed(analysis.study.patient_id)
     return analysis
+
+
+# --------------------------------------------------------------------------- donor volumetry
+
+CLOSED_CASE_STATUSES = ('closed', 'rejected')
+
+
+def open_case_donors(patient):
+    """The patient's donor links in transplant cases that are still open (not withdrawn)."""
+    return list(CaseDonor.objects.filter(donor=patient).exclude(status=CaseDonor.Status.WITHDRAWN)
+                .exclude(case__status__in=CLOSED_CASE_STATUSES).select_related('case__recipient')
+                .order_by('-added_at'))
+
+
+def volumetry_outdated(volumetry):
+    """True when the analysis was re-reviewed after the split was confirmed (rejected or a new total)."""
+    analysis = volumetry.analysis
+    return (analysis.review_status not in (R.ACCEPTED, R.EDITED)
+            or analysis.confirmed_liver_volume_ml != volumetry.total_volume_ml)
+
+
+def volumetry_proposal(analysis):
+    """
+    Proposed graft / remnant volumes of each graft type. The confirmed liver volume is split in proportion to
+    the AI's Couinaud segment volumes, so graft + remnant = total. No proposals when the AI result has no
+    segment volumes (older runs, or the segments step failed): the radiologist then enters the volumes.
+    """
+    raw = (analysis.ai_result or {}).get('segment_volumes_ml') or {}
+    segments = {name: Decimal(str(ml)) for name, ml in raw.items()}
+    total = analysis.confirmed_liver_volume_ml
+    segment_sum = sum(segments.values(), Decimal(0))
+    proposals = {}
+    if total and segment_sum > 0:
+        for graft_type, names in GRAFT_SEGMENTS.items():
+            graft = (total * sum((segments.get(n, Decimal(0)) for n in names), Decimal(0)) / segment_sum)
+            graft = graft.quantize(Decimal('0.1'))
+            if 0 < graft < total:
+                proposals[graft_type] = {'graft_volume_ml': graft, 'remnant_volume_ml': total - graft,
+                                         'remnant_percent': ((total - graft) / total * 100).quantize(Decimal('0.1'))}
+    return {'segment_volumes_ml': segments, 'total_volume_ml': total, 'proposals': proposals}
+
+
+@transaction.atomic
+def confirm_volumetry(analysis, staff, graft_type, graft_volume_ml, remnant_volume_ml, case_donor_id=None):
+    """Confirm a donor's graft / remnant split; replaces an earlier confirmation of the same analysis."""
+    if analysis.review_status not in (R.ACCEPTED, R.EDITED) or not analysis.confirmed_liver_volume_ml:
+        raise AnalysisError('Review the AI analysis (accept or edit) before confirming the volumetry.')
+    if graft_type not in GRAFT_SEGMENTS:
+        raise AnalysisError('Choose a valid graft type.')
+    links = open_case_donors(analysis.study.patient)
+    if not links:
+        raise AnalysisError('This patient is not a donor in an open transplant case.')
+    if case_donor_id is not None:
+        links = [link for link in links if link.pk == case_donor_id]
+        if not links:
+            raise AnalysisError("Choose one of this donor's open transplant cases.")
+    elif len(links) > 1:
+        raise AnalysisError('This donor is in more than one open case: choose the case.')
+    total = analysis.confirmed_liver_volume_ml
+    if graft_volume_ml <= 0 or remnant_volume_ml <= 0:
+        raise AnalysisError('Graft and remnant volumes must be above 0.')
+    if abs(graft_volume_ml + remnant_volume_ml - total) > total * Decimal(str(VOLUME_TOLERANCE)):
+        raise AnalysisError(f'Graft + remnant ({graft_volume_ml + remnant_volume_ml} mL) must match the confirmed '
+                            f'liver volume ({total} mL) within 2%.')
+    volumetry, _ = VolumetryResult.objects.update_or_create(analysis=analysis, defaults={
+        'case_donor': links[0], 'graft_type': graft_type, 'total_volume_ml': total,
+        'graft_volume_ml': graft_volume_ml, 'remnant_volume_ml': remnant_volume_ml,
+        'confirmed_by': staff, 'confirmed_at': timezone.now()})
+    cdss_hooks.imaging_changed(analysis.study.patient_id)   # donor GRWR and remnant checks
+    return volumetry
 
 
 # --------------------------------------------------------------------------- radiology report

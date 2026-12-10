@@ -32,8 +32,8 @@ def check_volumes(inp, th):
     v = inp.volumetry
     problem = ''
     if v is None:
-        problem = ('confirmed volumetry (imaging module not available yet)' if not inp.imaging_available
-                   else 'confirmed volumetry')
+        problem = inp.volumetry_missing or ('confirmed volumetry (imaging module not available yet)'
+                                            if not inp.imaging_available else 'confirmed volumetry')
     elif _volumetry_problem(v):
         problem = _volumetry_problem(v)
     if problem:
@@ -104,7 +104,8 @@ def evaluate_donor(inp, th):
                         values={'checks': checks, 'grwr_percent': by_code['GRWR']['value'],
                                 'remnant_percent': by_code['REMNANT']['value']},
                         explanation=[c['text'] for c in checks],
-                        missing=[c['missing'] for c in checks if c['missing']])
+                        # GRWR and remnant report the same missing volumetry: list it once.
+                        missing=list(dict.fromkeys(c['missing'] for c in checks if c['missing'])))
 
     failed = [c['label'] for c in checks if c['status'] == FAIL]
     if failed:

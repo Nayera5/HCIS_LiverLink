@@ -18,9 +18,11 @@ from apps.accounts.models import AuditLog
 from apps.cdss.models import CDSSAssessment, ClinicalAlert
 from apps.radiology.models import DicomInstance, DicomStudy, ImagingOrder
 from apps.radiology.tests import RadiologyTestBase
+from apps.registry.models import Patient
+from apps.transplant.models import CaseDonor, TransplantCase
 
 from . import client
-from .models import AIAnalysis, Lesion, RadiologyReport
+from .models import AIAnalysis, Lesion, RadiologyReport, VolumetryResult
 
 SERIES, OTHER_SERIES = '1.2.3.100', '1.2.3.200'
 
@@ -454,9 +456,129 @@ class SimulateAiResultCommandTests(AIAnalysisBase):
                                                 is_current=True)
         self.assertEqual((assessment.milan_status, assessment.analysis_id), ('outside', analysis.pk))
 
+    def test_donor_simulation_has_segment_volumes_and_no_lesions(self):
+        Patient.objects.filter(pk=self.other.pk).update(category='donor')
+        analysis = self.simulate('--liver-volume', '1500')
+        self.assertEqual(analysis.analysis_type, 'donor_volumetry')
+        self.assertFalse(analysis.lesions.exists())
+        self.assertAlmostEqual(sum(analysis.ai_result['segment_volumes_ml'].values()), 1500, delta=0.5)
+
     def test_bad_input_is_refused(self):
         from django.core.management import CommandError, call_command
         with self.assertRaises(CommandError):
             call_command('simulate_ai_result', 'NO-SUCH-MRN')
         with self.assertRaises(CommandError):
             call_command('simulate_ai_result', self.other.mrn, '--lesion', 'big')
+
+
+# Couinaud segment volumes of a donor liver (sum 1640 mL); the right lobe V-VIII is 1060 mL of it.
+SEGMENTS = {'I': 80, 'II': 130, 'III': 150, 'IV': 220, 'V': 230, 'VI': 250, 'VII': 280, 'VIII': 300}
+DONOR_RESULT = RESULT | {'lesions': [], 'lesion_count': 0, 'segment_volumes_ml': SEGMENTS}
+
+
+class DonorVolumetryTests(AIAnalysisBase):
+    """AI segment volumes -> radiologist-confirmed graft / remnant split -> CDSS donor GRWR and remnant checks."""
+
+    def setUp(self):
+        super().setUp()
+        Patient.objects.filter(pk=self.other.pk).update(category='donor', blood_group='O+')
+        self.other.refresh_from_db()
+        self.recipient = Patient.objects.create(
+            first_name='Rana', last_name='Recipient', date_of_birth='1970-01-01', sex='female', phone='01001234567',
+            category='recipient', blood_group='O+', weight_kg=Decimal('70'), height_cm=Decimal('165'))
+        case = TransplantCase.objects.create(recipient=self.recipient, referred_by=self.hep.staff_profile,
+                                             referral_date='2026-12-01', status='under_evaluation')
+        self.case_donor = CaseDonor.objects.create(case=case, donor=self.other)
+        self.fake_service(result=DONOR_RESULT)
+        self.analysis = AIAnalysis.objects.get(pk=self.run_ai().data['analysis_id'])
+        self.vol_url = f'/api/ai/analyses/{self.analysis.pk}/volumetry/'
+
+    def accept(self, **data):
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.review(self.analysis, decision=data.pop('decision', 'accepted'), **data)
+        self.assertEqual(r.status_code, 200, r.data)
+
+    def confirm(self, user=None, **data):
+        self.as_(user or self.rad)
+        body = {'graft_type': 'right_lobe', 'graft_volume_ml': '1066.7', 'remnant_volume_ml': '583.7'} | data
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(self.vol_url, body, format='json')
+
+    def donor_check(self):
+        return CDSSAssessment.objects.get(case_donor=self.case_donor, is_current=True)
+
+    def test_donor_run_proposes_the_split_after_review(self):
+        self.assertEqual(self.analysis.analysis_type, 'donor_volumetry')
+        self.as_(self.rad)
+        before = self.client.get(self.vol_url).data
+        self.assertFalse(before['reviewed'])
+        self.assertEqual(before['proposals'], {})
+        self.assertEqual(before['cases'][0]['case_donor'], self.case_donor.pk)
+
+        self.accept()
+        data = self.client.get(self.vol_url).data
+        self.assertEqual(data['total_volume_ml'], Decimal('1650.4'))
+        right = data['proposals']['right_lobe']   # 1650.4 x 1060 / 1640
+        self.assertEqual((right['graft_volume_ml'], right['remnant_volume_ml']), (Decimal('1066.7'), Decimal('583.7')))
+        self.assertEqual(right['remnant_percent'], Decimal('35.4'))
+        left = data['proposals']['left_lateral_segment']   # II + III = 280 of 1640
+        self.assertEqual(left['graft_volume_ml'] + left['remnant_volume_ml'], Decimal('1650.4'))
+        self.assertIsNone(data['volumetry'])
+
+    def test_confirmed_split_feeds_grwr_and_remnant(self):
+        self.accept()
+        r = self.confirm()
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data['volumetry']['remnant_percent'], '35.4')
+        self.assertTrue(AuditLog.objects.filter(entity_type='ai_analysis.volumetryresult', action='create').exists())
+
+        check = self.donor_check()
+        statuses = {c['code']: c['status'] for c in check.results['DONOR']['values']['checks']}
+        self.assertEqual((statuses['GRWR'], statuses['REMNANT']), ('pass', 'pass'))
+        self.assertEqual(check.grwr_percent, Decimal('1.5239'))    # 1066.7 g / 70 kg
+        self.assertEqual(check.analysis_id, self.analysis.pk)
+        self.assertEqual(check.input_snapshot['volumetry']['graft_type'], 'right_lobe')
+
+        # a heavier recipient: borderline, then too small
+        from apps.cdss.services import runner
+        for weight, expected in (('150', 'borderline'), ('200', 'fail')):
+            Patient.objects.filter(pk=self.recipient.pk).update(weight_kg=Decimal(weight))
+            runner.run_donor(self.case_donor.pk, 'test')
+            grwr = next(c for c in self.donor_check().results['DONOR']['values']['checks'] if c['code'] == 'GRWR')
+            self.assertEqual(grwr['status'], expected, weight)
+
+    def test_confirmation_is_checked(self):
+        self.assertEqual(self.confirm().status_code, 400)                  # not reviewed yet
+        self.accept()
+        self.assertEqual(self.confirm(user=self.hep).status_code, 403)    # radiologists only
+        r = self.confirm(remnant_volume_ml='400')                         # 1466.7 is not 1650.4 within 2 %
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('2%', r.data['detail'])
+        self.assertEqual(self.confirm(graft_type='whole_liver').status_code, 400)
+        self.assertEqual(self.confirm(case_donor=999).status_code, 400)
+        CaseDonor.objects.filter(pk=self.case_donor.pk).update(status='withdrawn')
+        self.assertEqual(self.confirm().status_code, 400)                  # no open case
+        self.assertFalse(VolumetryResult.objects.exists())
+
+    def test_new_review_makes_the_split_unused_until_confirmed_again(self):
+        self.accept()
+        self.assertEqual(self.confirm().status_code, 200)
+        self.accept(decision='edited', confirmed_liver_volume_ml='1500.0')
+        grwr = next(c for c in self.donor_check().results['DONOR']['values']['checks'] if c['code'] == 'GRWR')
+        self.assertEqual(grwr['status'], 'indeterminate')
+        self.assertIn('confirm it again', grwr['missing'])
+        self.as_(self.rad)
+        self.assertTrue(self.client.get(self.vol_url).data['outdated'])
+
+        r = self.confirm(graft_volume_ml='969.5', remnant_volume_ml='530.5')   # 1500 split again
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertFalse(r.data['outdated'])
+        self.assertEqual(VolumetryResult.objects.count(), 1)                  # replaced, not added
+        statuses = {c['code']: c['status'] for c in self.donor_check().results['DONOR']['values']['checks']}
+        self.assertEqual((statuses['GRWR'], statuses['REMNANT']), ('pass', 'pass'))
+
+    def test_no_volumetry_raises_a_missing_test_alert(self):
+        from apps.cdss.services import runner
+        runner.run_donor(self.case_donor.pk, 'test')
+        self.assertTrue(ClinicalAlert.objects.filter(patient=self.other, alert_type='missing_test',
+                                                     status='open', message__contains='confirmed volumetry').exists())

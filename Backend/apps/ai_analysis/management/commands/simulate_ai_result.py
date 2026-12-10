@@ -6,6 +6,10 @@ alerts work as usual. It is clearly marked as simulated in the model version and
   python manage.py simulate_ai_result <patient MRN or id>
   python manage.py simulate_ai_result <MRN> --lesion 62:VII                 (one 62 mm lesion: outside Milan)
   python manage.py simulate_ai_result <MRN> --lesion 25:VI --lesion 18:II   (two small lesions: within Milan)
+  python manage.py simulate_ai_result <donor MRN> --liver-volume 1500       (donor: no lesions, a donor volumetry run)
+
+Every simulated result has Couinaud segment volumes (typical shares of the liver volume), so the donor
+volumetry split can be tested too: right lobe (V-VIII) is 64 % of the liver, left lobe (II-IV) 31 %.
 """
 from decimal import Decimal
 
@@ -20,6 +24,8 @@ from apps.radiology.models import DicomStudy
 
 SIMULATED = 'SIMULATED result (no AI model was run)'
 DEFAULT_LESIONS = ['34:VII', '12:IVa']
+# Typical share of the liver volume per Couinaud segment (sums to 1).
+SEGMENT_SHARES = {'I': 0.05, 'II': 0.08, 'III': 0.09, 'IV': 0.14, 'V': 0.14, 'VI': 0.15, 'VII': 0.17, 'VIII': 0.18}
 
 
 def parse_lesion(text):
@@ -65,11 +71,15 @@ class Command(BaseCommand):
         if staff is None:
             raise CommandError('Could not find the radiologist of this study.')
 
-        lesions = [] if opts['no_lesions'] else [parse_lesion(t) for t in (opts['lesion'] or DEFAULT_LESIONS)]
+        donor = patient.category == Patient.Category.DONOR
+        default = [] if donor else DEFAULT_LESIONS   # a living donor's liver: no lesions unless asked for
+        lesions = [] if opts['no_lesions'] else [parse_lesion(t) for t in (opts['lesion'] or default)]
         result = {
             'model_version': SIMULATED,
             'input': {'type': 'simulated'},
             'liver_volume_ml': opts['liver_volume'],
+            'segment_volumes_ml': {name: round(opts['liver_volume'] * share, 1)
+                                   for name, share in SEGMENT_SHARES.items()},
             'lesion_count': len(lesions),
             'warnings': [f'{SIMULATED}: for testing the review, report and CDSS only.'],
             'lesions': [{'lesion_no': n, 'longest_axial_diameter_mm': d,
@@ -80,10 +90,13 @@ class Command(BaseCommand):
         with transaction.atomic():
             analysis = AIAnalysis.objects.create(
                 study=study, series_instance_uid=series[0]['series_instance_uid'], requested_by=staff,
+                analysis_type=(AIAnalysis.AnalysisType.DONOR_VOLUMETRY if donor
+                               else AIAnalysis.AnalysisType.LIVER_LESION),
                 ai_job_id='simulated', started_at=timezone.now())
             services.save_result(analysis, result, None)
 
         self.stdout.write(self.style.SUCCESS(
             f'Simulated analysis #{analysis.pk} saved on study {study.pk} ({series[0]["images"]} images) '
             f'for {patient.mrn}: {len(lesions)} lesion(s) '
-            + ', '.join(f'{d:g} mm' for d, _ in lesions) + '. It now waits for radiologist review.'))
+            + ', '.join(f'{d:g} mm' for d, _ in lesions) + '. It now waits for radiologist review'
+            + (' (then confirm the donor volumetry).' if donor else '.')))
