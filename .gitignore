@@ -27,6 +27,7 @@ local_settings.py
 db.sqlite3
 db.sqlite3-journal
 Backend/media/
+hcc_tace_seg/
 
 # Python testing / coverage
 .pytest_cache/

@@ -1,5 +1,7 @@
 import datetime
+import json
 
+from django.core.files.base import ContentFile
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -7,7 +9,8 @@ from apps.billing.models import Service
 from apps.emr.models import Encounter
 from apps.registry.models import Patient
 
-from .models import IMAGING_ROOM_NAMES, ImagingOrder, ImagingSlot
+from . import annotations as annotation_rules
+from .models import IMAGING_ROOM_NAMES, DicomAnnotation, DicomInstance, ImagingOrder, ImagingSlot
 
 MAX_SLOTS = 100  # per request
 SERVICE_FIELDS = ["billing_service", "billing_service_code", "billing_service_name"]
@@ -187,4 +190,100 @@ class SlotBatchSerializer(serializers.Serializer):
         if len(times) > MAX_SLOTS:
             raise serializers.ValidationError({"slot_minutes": f"At most {MAX_SLOTS} slots at once."})
         attrs["times"] = times
+        return attrs
+
+
+# ---------------------------------------------------------------- viewer annotations
+class JsonListField(serializers.Field):
+    """A list of objects, sent as JSON (multipart form fields carry it as a string)."""
+
+    def __init__(self, max_items, max_bytes, **kwargs):
+        self.max_items, self.max_bytes = max_items, max_bytes
+        super().__init__(**kwargs)
+
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            if len(data) > self.max_bytes:
+                raise serializers.ValidationError("Too much annotation data.")
+            try:
+                data = json.loads(data or "[]")
+            except ValueError:
+                raise serializers.ValidationError("Send a JSON list.")
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise serializers.ValidationError("Send a list of objects.")
+        if len(data) > self.max_items:
+            raise serializers.ValidationError(f"At most {self.max_items} items.")
+        if len(json.dumps(data)) > self.max_bytes:
+            raise serializers.ValidationError("Too much annotation data.")
+        return data
+
+    def to_representation(self, value):
+        return value
+
+
+class DicomAnnotationSerializer(serializers.ModelSerializer):
+    """Read and write. Multipart on create (the key image is a file); `annotations` / `measurements` are JSON."""
+
+    annotations = JsonListField(annotation_rules.MAX_ANNOTATIONS, annotation_rules.MAX_ANNOTATIONS_JSON, required=False)
+    measurements = JsonListField(annotation_rules.MAX_MEASUREMENTS, 200_000, required=False)
+    note = serializers.CharField(required=False, allow_blank=True, max_length=20000)
+    instance = serializers.PrimaryKeyRelatedField(queryset=DicomInstance.objects.all(), required=False, allow_null=True)
+    snapshot = serializers.FileField(write_only=True, required=False)
+    add_to_record = serializers.BooleanField(write_only=True, required=False, default=False)
+    has_snapshot = serializers.SerializerMethodField()
+    instance_number = serializers.CharField(source="instance.instance_number", read_only=True, default="")
+    created_by_name = serializers.SerializerMethodField()
+    document_title = serializers.CharField(source="document.title", read_only=True, default=None)
+    can_edit = serializers.SerializerMethodField()
+    record_outdated = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DicomAnnotation
+        fields = [
+            "annotation_id", "study", "instance", "instance_number", "series_instance_uid", "title", "note",
+            "annotations", "measurements", "snapshot", "has_snapshot", "add_to_record", "document", "document_title",
+            "created_by", "created_by_name", "created_at", "updated_at", "can_edit", "record_outdated",
+        ]
+        read_only_fields = ["annotation_id", "study", "document", "created_by", "created_at", "updated_at"]
+
+    def get_has_snapshot(self, obj):
+        return bool(obj.snapshot)
+
+    def get_created_by_name(self, obj):
+        user = obj.created_by
+        return (user.get_full_name() or user.get_username()) if user else ""
+
+    def get_record_outdated(self, obj):
+        """Changed since it was filed in the record: filing again adds the new version."""
+        return bool(obj.document_id and obj.updated_at > obj.document.uploaded_at)
+
+    def get_can_edit(self, obj):
+        request = self.context.get("request")
+        return bool(request and obj.created_by_id == request.user.pk)
+
+    def validate_title(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Enter a title.")
+        return value
+
+    def validate_measurements(self, value):
+        # Only the readable fields are kept: {tool, label, text} as short strings.
+        return [{key: str(item.get(key, ""))[:500] for key in ("tool", "label", "text")} for item in value]
+
+    def validate(self, attrs):
+        study = self.context["study"]
+        instance = attrs.get("instance")
+        if instance is not None and instance.study_id != study.pk:
+            raise serializers.ValidationError({"instance": "This image is not part of the study."})
+        if instance is not None and not attrs.get("series_instance_uid"):
+            attrs["series_instance_uid"] = instance.series_instance_uid
+        snapshot = attrs.get("snapshot")
+        if snapshot is not None:
+            data = snapshot.read()
+            try:
+                annotation_rules.check_snapshot(data)
+            except annotation_rules.SnapshotError as exc:
+                raise serializers.ValidationError({"snapshot": str(exc)})
+            attrs["snapshot"] = ContentFile(data, name="annotation.png")
         return attrs

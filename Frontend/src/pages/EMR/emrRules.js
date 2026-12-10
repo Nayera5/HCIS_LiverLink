@@ -14,6 +14,7 @@ export const DOCUMENT_TYPE_LABELS = {
   consent_form: 'Consent form',
   radiology_report: 'Radiology report',
   lab_report: 'Lab report',
+  annotated_image: 'Annotated image',
   other: 'Other',
 }
 

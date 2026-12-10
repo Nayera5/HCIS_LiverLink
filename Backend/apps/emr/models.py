@@ -287,6 +287,7 @@ class Document(models.Model):
         CONSENT_FORM = "consent_form", "Consent form"
         RADIOLOGY_REPORT = "radiology_report", "Radiology report"
         LAB_REPORT = "lab_report", "Lab report"
+        ANNOTATED_IMAGE = "annotated_image", "Annotated image"
         OTHER = "other", "Other"
 
     document_id = models.AutoField(primary_key=True)

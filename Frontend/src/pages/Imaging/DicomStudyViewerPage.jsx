@@ -80,7 +80,10 @@ export default function DicomStudyViewerPage() {
   return (
     <div className="dv-app">
       <header className="dv-header">
-        <button type="button" className="dv-back" onClick={() => navigate(backTarget(study, location.state))}>
+        <button type="button" className="dv-back" onClick={() => {
+          if (location.state?.backgroundLocation) navigate(-1)
+          else navigate(backTarget(study, location.state))
+        }}>
           <BackIcon size={16} /> Back to LiverLink
         </button>
         <div className="dv-brand" aria-hidden="true">
@@ -263,11 +266,13 @@ function SeriesView({ series, study, toolbarStart, segFiles = [], preferredSeg =
         </ul>
       )}
       <div className={`dv-modeview${current === 'stack' ? '' : ' is-hidden'}`}>
-        <DicomStackViewport series={series} study={study} toolbarStart={current === 'stack' ? toolbarStart : null} {...aiProps} />
+        <DicomStackViewport series={series} study={study} toolbarStart={current === 'stack' ? toolbarStart : null}
+          active={current === 'stack'} {...aiProps} />
       </div>
       {volume.available && workstationOpened && (
         <div className={`dv-modeview${current === 'stack' ? ' is-hidden' : ''}`}>
-          <DicomWorkstation series={series} show3d={current === 'vr'} toolbarStart={current === 'stack' ? null : toolbarStart} {...aiProps} />
+          <DicomWorkstation series={series} study={study} show3d={current === 'vr'} active={current !== 'stack'}
+            toolbarStart={current === 'stack' ? null : toolbarStart} {...aiProps} />
         </div>
       )}
     </>
