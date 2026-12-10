@@ -21,7 +21,7 @@ from apps.registry.test_api import PatientAPITestBase
 from apps.scheduling.models import Appointment
 
 from . import enhance, services
-from .models import DicomInstance, ImagingOrder, ImagingSlot
+from .models import DicomInstance, DicomStudy, ImagingOrder, ImagingSlot
 
 URL = "/api/radiology/orders/"
 MY = "/api/radiology/my-orders/"
@@ -820,6 +820,22 @@ class DicomUploadTests(RadiologyTestBase):
             self.assertEqual(upload_response.status_code, 403)
             list_response = self.client.get(f"/api/radiology/patients/{self.own.pk}/dicom-studies/")
             self.assertEqual(list_response.status_code, 403)
+
+    def test_unassigned_studies_are_listed_only_to_imaging_managers(self):
+        unassigned = DicomStudy.objects.create(
+            patient=None, uploaded_by=self.rad, study_instance_uid=generate_uid(),
+        )
+        DicomStudy.objects.create(
+            patient=self.own, uploaded_by=self.rad, study_instance_uid=generate_uid(),
+        )
+
+        self.as_(self.rad)
+        response = self.client.get("/api/radiology/dicom-studies/unassigned/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([study["study_id"] for study in response.data], [unassigned.study_id])
+
+        self.as_(self.hep)
+        self.assertEqual(self.client.get("/api/radiology/dicom-studies/unassigned/").status_code, 403)
 
 
 

@@ -403,6 +403,47 @@ class ImagingSlotDetailView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+def dicom_study_rows(studies):
+    rows = []
+    for study in studies:
+        instances = [
+            {
+                "instance_id": item.instance_id,
+                "sop_instance_uid": item.sop_instance_uid,
+                "series_instance_uid": item.series_instance_uid,
+                "series_description": item.series_description,
+                "instance_number": item.instance_number,
+                "rows": item.rows,
+                "columns": item.columns,
+                "transfer_syntax_uid": item.transfer_syntax_uid,
+                "preview_url": f"/api/radiology/dicom-instances/{item.instance_id}/preview/",
+                "download_url": f"/api/radiology/dicom-instances/{item.instance_id}/download/",
+            }
+            for item in study.instances.all()
+        ]
+        rows.append({
+            "study_id": study.study_id,
+            "study_instance_uid": study.study_instance_uid,
+            "study_description": study.study_description,
+            "study_date": study.study_date,
+            "modality": study.modality,
+            "orthanc_study_id": study.orthanc_study_id,
+            "created_at": study.created_at,
+            "instances": instances,
+        })
+    return rows
+
+
+class UnassignedDicomStudyListView(APIView):
+    """GET /api/radiology/dicom-studies/unassigned/"""
+
+    permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
+
+    def get(self, request):
+        studies = DicomStudy.objects.filter(patient__isnull=True).prefetch_related("instances")
+        return Response(dicom_study_rows(studies))
+
+
 class DicomStudyListView(APIView):
     """GET /api/radiology/patients/<patient_id>/dicom-studies/"""
 
@@ -422,34 +463,7 @@ class DicomStudyListView(APIView):
             raise PermissionDenied("You cannot access this patient's imaging studies.")
 
         studies = DicomStudy.objects.filter(patient=patient).prefetch_related("instances")
-        rows = []
-        for study in studies:
-            instances = [
-                {
-                    "instance_id": item.instance_id,
-                    "sop_instance_uid": item.sop_instance_uid,
-                    "series_instance_uid": item.series_instance_uid,
-                    "series_description": item.series_description,
-                    "instance_number": item.instance_number,
-                    "rows": item.rows,
-                    "columns": item.columns,
-                    "transfer_syntax_uid": item.transfer_syntax_uid,
-                    "preview_url": f"/api/radiology/dicom-instances/{item.instance_id}/preview/",
-                    "download_url": f"/api/radiology/dicom-instances/{item.instance_id}/download/",
-                }
-                for item in study.instances.all()
-            ]
-            rows.append({
-                "study_id": study.study_id,
-                "study_instance_uid": study.study_instance_uid,
-                "study_description": study.study_description,
-                "study_date": study.study_date,
-                "modality": study.modality,
-                "orthanc_study_id": study.orthanc_study_id,
-                "created_at": study.created_at,
-                "instances": instances,
-            })
-        return Response(rows)
+        return Response(dicom_study_rows(studies))
 
 
 class DicomUploadView(APIView):
