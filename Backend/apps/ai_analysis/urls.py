@@ -12,4 +12,6 @@ urlpatterns = [
     path('analyses/<int:pk>/review/', views.ReviewView.as_view(), name='ai_analysis_review'),
     path('analyses/<int:pk>/volumetry/', views.VolumetryView.as_view(), name='ai_analysis_volumetry'),
     path('analyses/<int:pk>/segmentation/', views.SegmentationView.as_view(), name='ai_analysis_segmentation'),
+    path('analyses/<int:pk>/labelmap/', views.LabelmapView.as_view(), name='ai_analysis_labelmap'),
+    path('seg-files/<int:instance_id>/labelmap/', views.SegFileLabelmapView.as_view(), name='ai_seg_file_labelmap'),
 ]

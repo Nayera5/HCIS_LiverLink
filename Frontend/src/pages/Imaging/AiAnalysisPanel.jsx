@@ -3,6 +3,7 @@
 // write and sign the report. Doctors read. The CDSS (Milan check) uses only reviewed results and a signed report.
 // Donors: after the review, the radiologist confirms the graft / remnant split (CDSS GRWR and remnant checks).
 import { useCallback, useEffect, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   GRAFT_TYPES, HCC_LIRADS, LIRADS, confirmVolumetry, downloadSegmentation, getReport, getStudyAnalyses, getVolumetry,
   refreshAnalysis, reviewAnalysis, runAnalysis, saveReport, signReport,
@@ -19,8 +20,9 @@ import SelectField from '../../components/ui/SelectField'
 import TextAreaField from '../../components/ui/TextAreaField'
 import TextField from '../../components/ui/TextField'
 import { useApi } from '../../hooks/useApi'
-import { ScanIcon } from '../../components/ui/icons'
+import { ChevronDownIcon, ScanIcon } from '../../components/ui/icons'
 import { formatDateTime } from '../../utils/format'
+import { viewerPath } from './dicomStudies'
 import './Imaging.css'
 
 const POLL_MS = 15000
@@ -97,10 +99,28 @@ function StudySection({ study, refreshKey }) {
 
   const signed = report?.status === 'signed'
   const title = `${study.modality || 'Study'} · ${study.study_description || 'DICOM study'}`
+  // Each study is a drop-down: closed it is one line with a summary; opened it shows the analyses and the report.
+  const [open, setOpen] = useState(false)
+  const latest = data?.analyses[0]
+  const bodyId = `ai-study-${study.study_id}`
 
   return (
-    <section className="ai-study">
-      <h3 className="ai-study__title">{title} <span className="ai-muted">(study #{study.study_id})</span></h3>
+    <section className={`ai-study${open ? ' is-open' : ''}`}>
+      <button type="button" className="ai-study__head" aria-expanded={open} aria-controls={bodyId}
+        onClick={() => setOpen((v) => !v)}>
+        <ChevronDownIcon className="ai-chevron" size={18} />
+        <span className="ai-study__title">{title} <span className="ai-muted">(study #{study.study_id})</span></span>
+        {data && (
+          <span className="ai-study__summary">
+            <span className="ai-muted">{data.analyses.length} AI analys{data.analyses.length === 1 ? 'is' : 'es'}</span>
+            {running && <Badge tone="info">AI running</Badge>}
+            {latest && !running && <Badge tone={RUN_TONE[latest.status]}>latest: {latest.status}</Badge>}
+            {latest?.status === 'completed' && <Badge tone={REVIEW_TONE[latest.review_status]}>review: {latest.review_status}</Badge>}
+            {report && <Badge tone={signed ? 'success' : 'warning'}>report: {report.status}</Badge>}
+          </span>
+        )}
+      </button>
+      <div id={bodyId} className="ai-study__body" hidden={!open}>
       {flash && <Alert variant="success">{flash}</Alert>}
       {error && <Alert variant="error">{error}</Alert>}
       {loadError && <Alert variant="error">{getErrorMessage(loadError, 'Could not load the AI analyses.')}</Alert>}
@@ -122,22 +142,32 @@ function StudySection({ study, refreshKey }) {
           )}
           {data.analyses.length === 0 ? (
             <p className="ai-muted">No AI analysis of this study yet.</p>
-          ) : data.analyses.map((analysis) => (
+          ) : data.analyses.map((analysis, index) => (
             <AnalysisCard key={analysis.analysis_id} analysis={analysis} manage={manage} signed={signed}
-              busy={busy} act={act} />
+              busy={busy} act={act} defaultOpen={index === 0} />
           ))}
           <ReportSection key={report?.updated_at || 'none'} study={study} report={report} manage={manage} busy={busy} act={act}
             pendingReview={data.analyses.some((a) => a.status === 'completed' && a.review_status === 'pending')} />
         </>
       )}
+      </div>
     </section>
   )
 }
 
-function AnalysisCard({ analysis, manage, signed, busy, act }) {
+// `defaultOpen`: the newest analysis starts opened; older ones are one line until clicked.
+function AnalysisCard({ analysis, manage, signed, busy, act, defaultOpen = false }) {
   const [reviewing, setReviewing] = useState(false)
+  const [open, setOpen] = useState(defaultOpen)
   const done = analysis.status === 'completed'
   const reviewed = analysis.review_status !== 'pending'
+  const navigate = useNavigate()
+  const location = useLocation()
+  // The viewer opens on the analysed series with the segmentation drawn over the CT.
+  const viewOnImages = () => navigate(
+    `${viewerPath(analysis.study)}?series=${encodeURIComponent(analysis.series_instance_uid)}`,
+    { state: { from: `${location.pathname}${location.search}` } },
+  )
 
   const download = async () => {
     const blob = await downloadSegmentation(analysis.analysis_id)
@@ -149,15 +179,19 @@ function AnalysisCard({ analysis, manage, signed, busy, act }) {
   }
 
   return (
-    <div className="ai-card">
-      <div className="ai-card__head">
+    <div className={`ai-card${open ? ' is-open' : ''}`}>
+      <button type="button" className="ai-card__head ai-card__toggle" aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}>
+        <ChevronDownIcon className="ai-chevron" size={16} />
         <strong>AI analysis #{analysis.analysis_id}</strong>
         <Badge tone={RUN_TONE[analysis.status]}>{analysis.status}</Badge>
         {done && <Badge tone={REVIEW_TONE[analysis.review_status]}>review: {analysis.review_status}</Badge>}
         <span className="ai-muted">
           {analysis.model_version || 'AI model'} · started by {analysis.requested_by_name} · {formatDateTime(analysis.created_at)}
         </span>
-      </div>
+      </button>
+      {open && (
+      <>
 
       {analysis.status === 'failed' && <Alert variant="error">{analysis.error_message || 'The AI job failed.'}</Alert>}
       {!done && analysis.status !== 'failed' && (
@@ -185,7 +219,10 @@ function AnalysisCard({ analysis, manage, signed, busy, act }) {
           <LesionTable lesions={analysis.lesions} />
           <div className="ai-row">
             {analysis.segmentation_url && (
-              <Button size="sm" variant="secondary" onClick={download}>Download segmentation (DICOM SEG)</Button>
+              <>
+                <Button size="sm" variant="primary" onClick={viewOnImages}>View segmentation on images</Button>
+                <Button size="sm" variant="secondary" onClick={download}>Download segmentation (DICOM SEG)</Button>
+              </>
             )}
             {manage && !signed && !reviewing && (
               <Button size="sm" variant="primary" onClick={() => setReviewing(true)}>
@@ -207,6 +244,8 @@ function AnalysisCard({ analysis, manage, signed, busy, act }) {
               : <p className="ai-muted">Donor volumetry: review the AI result first, then confirm the graft split.</p>
           )}
         </>
+      )}
+      </>
       )}
     </div>
   )

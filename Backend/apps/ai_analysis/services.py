@@ -13,15 +13,18 @@ AI analysis workflow:
 Only analyses reviewed as accepted or edited may be used by the CDSS (spec 4.23). Every finished run, review
 and signed report re-runs the patient's CDSS assessments (Milan check; donor GRWR and remnant).
 """
+import base64
 import logging
 import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 import pydicom
 from django.conf import settings
 from django.core.files.base import ContentFile
@@ -67,9 +70,10 @@ def request_analysis(study, staff, series_instance_uid, acquisition_number=''):
     if images < minimum:
         raise AnalysisError(f'This series has {images} image(s); the AI needs a CT volume of at least '
                             f'{minimum} slices. Upload the whole series.')
-    if AIAnalysis.objects.filter(study=study, series_instance_uid=series_instance_uid,
-                                 acquisition_number=acquisition_number,
-                                 status__in=[S.QUEUED, S.RUNNING]).exists():
+    same_series = AIAnalysis.objects.filter(study=study, series_instance_uid=series_instance_uid,
+                                            acquisition_number=acquisition_number)
+    fail_lost_runs(same_series.filter(status=S.QUEUED, ai_job_id=''))
+    if same_series.filter(status__in=[S.QUEUED, S.RUNNING]).exists():
         raise AnalysisError('An AI analysis of this series is already running.')
 
     kind = (AIAnalysis.AnalysisType.DONOR_VOLUMETRY if study.patient.category == Patient.Category.DONOR
@@ -84,11 +88,31 @@ def request_analysis(study, staff, series_instance_uid, acquisition_number=''):
     return analysis
 
 
+SERVER_STARTED_AT = timezone.now()  # this module loads when the server starts, before any request
+LOST_RUN_MESSAGE = ('Stopped before the scan reached the AI service (the server was restarted or stopped). '
+                    'Run the analysis again.')
+
+
+def fail_lost_runs(analyses):
+    """
+    Mark as failed the queued runs that never reached the AI service and were requested before this server
+    started: the thread sending them died with the old server. Otherwise they would stay queued and block
+    a new run of the series. A run requested since the start is never touched, however slow its upload.
+    (Any error inside a live thread already ends the run as failed, see _run_in_background.)
+    """
+    for analysis in analyses:
+        if analysis.status == S.QUEUED and not analysis.ai_job_id and analysis.created_at < SERVER_STARTED_AT:
+            _set(analysis, status=S.FAILED, error_message=LOST_RUN_MESSAGE, finished_at=timezone.now())
+
+
 def _run_in_background(analysis_id):
     try:
         run_analysis(analysis_id)
-    except Exception:
+    except Exception as exc:  # anything unexpected: end as failed with the reason, never stay queued/running
         logger.exception('AI analysis %s failed', analysis_id)
+        AIAnalysis.objects.filter(pk=analysis_id, status__in=[S.QUEUED, S.RUNNING]).update(
+            status=S.FAILED, error_message=f'Unexpected error: {type(exc).__name__}: {exc}'[:2000],
+            finished_at=timezone.now())
     finally:
         close_old_connections()  # this thread opened its own database connection
 
@@ -129,7 +153,10 @@ def refresh(analysis):
     if analysis.status not in (S.QUEUED, S.RUNNING):
         raise AnalysisError('Only a queued or running analysis can be refreshed.')
     if not analysis.ai_job_id:
-        raise AnalysisError('The series was never sent to the AI service; run the analysis again.')
+        fail_lost_runs([analysis])
+        if analysis.status == S.QUEUED:
+            raise AnalysisError('The scan is still being sent to the AI service. Check again in a few minutes.')
+        return analysis
     _apply_job(analysis, client.get_job(analysis.ai_job_id))
     analysis.refresh_from_db()
     return analysis
@@ -142,6 +169,75 @@ def _apply_job(analysis, job):
     elif job['status'] == 'failed':
         _set(analysis, status=S.FAILED, error_message=job.get('error') or 'The AI job failed.',
              finished_at=timezone.now())
+
+
+def labelmap(analysis):
+    """
+    The AI segmentation for the viewer overlay, read from the stored DICOM SEG (see seg_labelmap).
+    Labels: 1 = liver, n + 1 = lesion n (a lesion is written over the liver).
+    """
+    if not analysis.seg_file:
+        raise AnalysisError('This analysis has no segmentation (not finished, or the input was not DICOM).')
+    with analysis.seg_file.open('rb') as f:
+        seg = pydicom.dcmread(f)
+    return seg_labelmap(seg, analysis.study, analysis.series_instance_uid)
+
+
+def uploaded_seg_labelmap(instance):
+    """
+    A DICOM SEG file stored in a study (e.g. the expert segmentation of a dataset) for the viewer overlay, drawn on
+    the CT series it names (ReferencedSeriesSequence). Labels = the file's segment numbers.
+    """
+    if not instance.file:
+        raise AnalysisError('The segmentation file is not available in storage.')
+    with instance.file.open('rb') as f:
+        seg = pydicom.dcmread(f)
+    if str(seg.get('Modality', '')) != 'SEG':
+        raise AnalysisError('This file is not a segmentation (DICOM SEG).')
+    try:
+        series_uid = str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID)
+    except (AttributeError, IndexError):
+        raise AnalysisError('The segmentation does not name the CT series it was made from.') from None
+    return seg_labelmap(seg, instance.study, series_uid)
+
+
+def seg_labelmap(seg, study, series_instance_uid):
+    """
+    A DICOM SEG as label images for the viewer overlay: one label image per CT slice that holds any label, keyed by
+    our DicomInstance id (the SEG frames name their CT slice by SOPInstanceUID). Where segments overlap, the higher
+    segment number is shown.
+    {rows, columns, segments: [{value, label}], slices: [{instance_id, data}]}, data = base64 of the
+    zlib-compressed uint8 label image (rows × columns, row by row).
+    """
+    frames = seg.pixel_array
+    if frames.ndim == 2:
+        frames = frames[None]
+    rows, columns = int(seg.Rows), int(seg.Columns)
+    instance_of = dict(DicomInstance.objects.filter(study=study, series_instance_uid=series_instance_uid)
+                       .exclude(sop_instance_uid='').values_list('sop_instance_uid', 'pk'))
+
+    placed = []  # (segment number, instance id, frame)
+    for frame, group in zip(frames, seg.PerFrameFunctionalGroupsSequence):
+        try:
+            number = int(group.SegmentIdentificationSequence[0].ReferencedSegmentNumber)
+            source = group.DerivationImageSequence[0].SourceImageSequence[0].ReferencedSOPInstanceUID
+        except (AttributeError, IndexError):
+            continue
+        if source in instance_of:
+            placed.append((number, instance_of[source], frame))
+    if not placed:
+        raise AnalysisError('The segmentation does not refer to any stored image of this series.')
+
+    images = {}
+    for number, instance_id, frame in sorted(placed, key=lambda item: item[0]):  # liver first, lesions over it
+        image = images.setdefault(instance_id, np.zeros((rows, columns), np.uint8))
+        image[frame > 0] = number
+    return {
+        'rows': rows, 'columns': columns,
+        'segments': [{'value': int(s.SegmentNumber), 'label': str(s.SegmentLabel)} for s in seg.SegmentSequence],
+        'slices': [{'instance_id': pk, 'data': base64.b64encode(zlib.compress(image.tobytes(), 6)).decode('ascii')}
+                   for pk, image in images.items()],
+    }
 
 
 def _set(analysis, **fields):

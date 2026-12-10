@@ -114,6 +114,7 @@ What the service does to stay fast:
 | `AI_RESAMPLE_THREADS`, `AI_SAVING_THREADS` | `1` | TotalSegmentator worker threads (more is faster but uses more RAM) |
 | `AI_CROP_MARGIN_MM` | `20` | The precise models run only on the CT around the roughly located liver, plus this margin (less memory and time) |
 | `AI_MIN_CT_SLICES` | `20` | A CT with fewer slices is refused (single images are not a volume) |
+| `TOTALSEG_HOME_DIR` | `%USERPROFILE%\.totalsegmentator` | Where TotalSegmentator keeps its model weights (`nnunet\results\Dataset...`). Set it to use weights copied from someone else, or to keep them on another drive |
 
 ## Clean-up rules applied to the model output
 

@@ -43,6 +43,8 @@ with a free GPU instead:
 ```python
 # Cell 2: start the service with a secret key. The health line must say "device":"gpu"
 import os, secrets, subprocess, time
+!pkill -f "uvicorn app:app"  # stop a server from an earlier run: it would keep port 8100 and its old key
+time.sleep(2)
 os.environ['AI_SERVICE_KEY'] = KEY = secrets.token_urlsafe(24)
 server = subprocess.Popen(['python', '-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8100'],
                           stdout=open('server.log', 'w'), stderr=subprocess.STDOUT)
@@ -55,6 +57,7 @@ print('\nAI_SERVICE_KEY =', KEY)
 # Cell 3: public link
 !wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O cloudflared && chmod +x cloudflared
 import re
+!pkill -f cloudflared  # stop a tunnel from an earlier run
 tunnel = subprocess.Popen(['./cloudflared', 'tunnel', '--url', 'http://127.0.0.1:8100', '--no-autoupdate'],
                           stdout=open('tunnel.log', 'w'), stderr=subprocess.STDOUT)
 for _ in range(30):
@@ -80,6 +83,9 @@ else:
 **Notes about Colab:**
 - Keep the Colab tab open while you test.
 - A new Colab session has a **new link and key**. Run the cells again and update `.env` each time.
+- Every run of cell 2 makes a new key, and every run of cell 3 a new link: after re-running them, copy both
+  again. If cell 4 answers `Missing or wrong X-API-Key header`, an old server is still running: run cells 2–4
+  again (they stop the old server and tunnel first).
 - If a job fails, run `!tail -40 server.log` in a new cell to see why.
 - Only send public test scans to Colab, never real patient scans.
 

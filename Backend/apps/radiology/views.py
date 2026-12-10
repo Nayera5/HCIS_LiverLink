@@ -766,7 +766,8 @@ def file_available(instance):
 
 
 def series_header(instances):
-    """Modality, SeriesNumber, NumberOfFrames and ImageType from the header of the series' first readable file.
+    """Modality, SeriesNumber, NumberOfFrames and ImageType from the header of the series' first readable file,
+    and for a DICOM SEG the series it segments (ReferencedSeriesSequence; '' when not named).
 
     Only the header is read (stop_before_pixels); None when no file can be read."""
     from pydicom import dcmread
@@ -780,6 +781,10 @@ def series_header(instances):
                 ds = dcmread(handle, stop_before_pixels=True)
         except Exception:
             continue
+        try:
+            source_series_uid = str(ds.ReferencedSeriesSequence[0].SeriesInstanceUID)
+        except (AttributeError, IndexError):
+            source_series_uid = ""
         image_type = ds.get("ImageType") or []
         image_type = [str(v) for v in image_type] if isinstance(image_type, (list, MultiValue)) else [str(image_type)]
         return {
@@ -787,6 +792,7 @@ def series_header(instances):
             "series_number": dicom_series.parse_int(ds.get("SeriesNumber")),
             "number_of_frames": dicom_series.parse_int(ds.get("NumberOfFrames")) or 1,
             "image_type": image_type,
+            "source_series_uid": source_series_uid,
         }
     return None
 
@@ -804,7 +810,10 @@ def series_row(series_uid, items):
         if problem:
             problems.append(problem)
     frames = header["number_of_frames"] if header else 1
-    if frames > 1:
+    if header and header["modality"] == "SEG":
+        problems.append("This is a segmentation (DICOM SEG), not an image series. Open the CT series it was made "
+                        "from: the segmentation is drawn over it (Stack, MPR and Volume rendering).")
+    elif frames > 1:
         problems.append(f"Multi-frame images ({frames} frames in one file) are not supported by the viewer yet.")
     missing = sum(not ok for ok in available.values())
     if missing == len(items):
@@ -828,6 +837,8 @@ def series_row(series_uid, items):
         "series_description": next((item.series_description for item in items if item.series_description), ""),
         "series_number": header["series_number"] if header else None,
         "modality": header["modality"] if header else "",
+        # DICOM SEG: the series it segments, opened in its place by the viewer ('' otherwise)
+        "source_series_uid": header["source_series_uid"] if header and header["modality"] == "SEG" else "",
         "image_count": len(items),
         "number_of_frames": frames,
         "transfer_syntax_uids": sorted({item.transfer_syntax_uid for item in items if item.transfer_syntax_uid}),

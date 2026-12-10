@@ -3,6 +3,7 @@ import io
 import shutil
 import tempfile
 import zipfile
+from datetime import timedelta
 from pathlib import Path
 
 import pydicom
@@ -21,7 +22,7 @@ from apps.radiology.tests import RadiologyTestBase
 from apps.registry.models import Patient
 from apps.transplant.models import CaseDonor, TransplantCase
 
-from . import client
+from . import client, services
 from .models import AIAnalysis, Lesion, RadiologyReport, VolumetryResult
 
 SERIES, OTHER_SERIES = '1.2.3.100', '1.2.3.200'
@@ -191,6 +192,33 @@ class AIAnalysisTests(AIAnalysisBase):
         r = self.client.post(f'/api/ai/analyses/{pk}/refresh/')
         self.assertEqual((r.status_code, r.data['status'], len(r.data['lesions'])), (200, 'completed', 2))
         self.assertEqual(self.client.post(f'/api/ai/analyses/{pk}/refresh/').status_code, 400)  # already done
+
+    def test_run_lost_before_reaching_the_service_fails_and_frees_the_series(self):
+        lost = AIAnalysis.objects.create(study=self.study, series_instance_uid=SERIES,  # queued, never sent
+                                         requested_by=self.rad.staff_profile)
+        self.fake_service()
+        self.as_(self.rad)
+        self.assertEqual(self.client.post(f'/api/ai/analyses/{lost.pk}/refresh/').status_code, 400)  # still sending
+        self.assertEqual(self.run_ai().status_code, 400)
+        self.assertEqual(AIAnalysis.objects.get(pk=lost.pk).status, 'queued')  # a slow upload is left alone
+
+        # requested before this server started: its thread died with the old server
+        AIAnalysis.objects.filter(pk=lost.pk).update(created_at=services.SERVER_STARTED_AT - timedelta(seconds=1))
+        r = self.client.get(self.url)
+        row = next(a for a in r.data['analyses'] if a['analysis_id'] == lost.pk)
+        self.assertEqual(row['status'], 'failed')
+        self.assertIn('Run the analysis again', row['error_message'])
+        self.assertEqual(self.run_ai().status_code, 201)
+
+    def test_unexpected_error_in_the_background_run_ends_as_failed_with_the_reason(self):
+        analysis = AIAnalysis.objects.create(study=self.study, series_instance_uid=SERIES,
+                                             requested_by=self.rad.staff_profile)
+        with mock.patch.object(client, 'submit', side_effect=RuntimeError('connection dropped')), \
+                self.assertLogs('apps.ai_analysis.services', 'ERROR'):
+            services._run_in_background(analysis.pk)
+        analysis.refresh_from_db()
+        self.assertEqual(analysis.status, 'failed')
+        self.assertIn('RuntimeError: connection dropped', analysis.error_message)
 
     # ------------------------------------------------------------------ who may do what
 

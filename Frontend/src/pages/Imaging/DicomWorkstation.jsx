@@ -19,7 +19,9 @@ import {
   TrackballRotateTool, WindowLevelTool, ZoomTool, synchronizers,
 } from '@cornerstonejs/tools'
 import { fetchDicomInfo, fetchDicomPreview } from '../../api/imaging'
+import { addAiOverlay, removeAiOverlay, setAiOverlayVisible } from '../../viewer/aiOverlay'
 import { imageIdFor, initCornerstone } from '../../viewer/cornerstone'
+import AiSegmentationSection from './AiSegmentationSection'
 import { InvertIcon, PanIcon, ResetIcon, WindowLevelIcon, ZoomIcon, ZoomInIcon, ZoomOutIcon } from '../../viewer/icons'
 import {
   clampSplit, instanceAtVolumeIndex, isAxialAcquisition, seriesLabel, voiFromWindow, volumeIdFor, volumeInstances,
@@ -77,7 +79,10 @@ function applyMode(toolGroup, mode) {
  * `show3d`: Volume Rendering mode (axial, sagittal, coronal + 3D); false = MPR mode (the three 2D views only).
  * The component stays mounted when the mode changes, so the volume is built once per series.
  */
-export default function DicomWorkstation({ series, show3d = true, toolbarStart = null }) {
+// `ai` (from useAiSegmentation), `aiVisible` and `onToggleAi`: the AI segmentation overlay, shared with Stack mode.
+export default function DicomWorkstation({
+  series, show3d = true, toolbarStart = null, ai = null, aiVisible = true, onToggleAi = () => {},
+}) {
   const uid = useId().replace(/:/g, '')
   const engineId = `liverlink-ws-${uid}`
   const toolGroupId = `liverlink-ws-2d-${uid}`
@@ -108,6 +113,8 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   const [enhance, setEnhance] = useState(NO_FILTER)
   const [filtered, setFiltered] = useState({ key: '', url: '' })
   const [filtering, setFiltering] = useState(false)
+  const [overlay, setOverlay] = useState({ state: 'none', error: '' }) // the AI overlay on the 2D views
+  const segmentationId = `liverlink-ai-${uid}`
 
   const ready = phase.state === 'ready'
   const views2d = () => VIEWS.map((v) => engineRef.current?.getViewport(viewportId(v.key))).filter(Boolean)
@@ -238,6 +245,35 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
         }
       })
   }, [want3d, viewportId, toolGroup3dId, engineId, volumeId])
+
+  // --- AI segmentation overlay: the series' AI segmentation (loaded by the page) on the three 2D views.
+  const labelmap = ai?.state === 'ready' ? ai.labelmap : null
+  useEffect(() => {
+    if (!ready || !labelmap) return undefined
+    let active = true
+    const ids2d = VIEWS.map((v) => viewportId(v.key))
+    const imageIds = cache.getVolume(volumeId)?.imageIds || []
+    const indexOf = new Map(volumeInstances(series).map((item) => [item.instance_id, imageIds.indexOf(imageIdFor(item.file_url))]))
+    addAiOverlay({ volumeId, segmentationId, viewportIds: ids2d, labelmap, volumeIndexOf: (id) => indexOf.get(id) ?? -1 })
+      .then(() => {
+        if (!active) return
+        engineRef.current?.render()
+        setOverlay({ state: 'ready', error: '' })
+      })
+      .catch((error) => active && setOverlay({ state: 'error', error: error?.message || 'The AI segmentation could not be shown.' }))
+    return () => {
+      active = false
+      setOverlay({ state: 'none', error: '' })
+      removeAiOverlay(segmentationId)
+    }
+  }, [ready, labelmap, series, volumeId, viewportId, segmentationId])
+
+  useEffect(() => {
+    if (overlay.state !== 'ready') return
+    setAiOverlayVisible(VIEWS.map((v) => viewportId(v.key)), segmentationId, aiVisible)
+    engineRef.current?.render()
+  }, [overlay.state, aiVisible, viewportId, segmentationId])
+  const aiShown = overlay.state === 'error' ? { ...ai, state: 'error', error: overlay.error } : ai
 
   // --- Volume streaming progress and load errors.
   useEffect(() => {
@@ -475,6 +511,14 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
           <button type="button" className="dv-tool" disabled={!ready} title="Reset all views"
             onClick={resetAll}><ResetIcon /><span>Reset all</span></button>
         </div>
+        {overlay.state === 'ready' && (
+          <>
+            <span className="dv-toolbar__sep" aria-hidden="true" />
+            <button type="button" className={`dv-tool${aiVisible ? ' is-active' : ''}`} aria-pressed={aiVisible}
+              title="Show or hide the AI segmentation (liver and lesions) on the 2D views"
+              onClick={onToggleAi}><span>AI overlay</span></button>
+          </>
+        )}
         <div className="dv-toolbar__status" aria-live="polite">
           {win && <span className="dv-chip">W {Math.round(win.width)} / L {Math.round(win.center)}</span>}
           {loadingVolume
@@ -632,6 +676,11 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
                 </p>
               )}
             </section>
+
+            {ai && (
+              <AiSegmentationSection ai={aiShown} visible={aiVisible} onToggle={onToggleAi}
+                note="Shown on the axial, sagittal and coronal views." />
+            )}
 
             <section className="dv-section">
               <h3 className="dv-section__title">Volume</h3>
