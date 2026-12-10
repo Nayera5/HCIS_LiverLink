@@ -7,6 +7,8 @@ AI image analysis API (module 9), mounted at /api/ai/.
     POST analyses/<pk>/refresh/            check the AI job once more (after a server restart)
     POST analyses/<pk>/review/             accept, edit or reject {decision, confirmed_liver_volume_ml?, lesions?, note?}
     GET  analyses/<pk>/segmentation/       the DICOM SEG file for the viewer
+    GET  analyses/<pk>/labelmap/           the same segmentation as label images per CT slice (viewer overlay)
+    GET  seg-files/<instance_id>/labelmap/ a DICOM SEG stored in a study (e.g. expert), same format (viewer overlay)
     GET  studies/<study_id>/report/        the study's radiology report (null when none)
     PUT  studies/<study_id>/report/        write the draft {findings, impression, lirads_category,
                                            vascular_invasion, extrahepatic_spread}
@@ -28,7 +30,7 @@ from apps.accounts.audit import audit
 from apps.accounts.models import AuditLog
 from apps.accounts.permissions import HasCapability
 from apps.accounts.rbac import get_staff_profile, has_capability
-from apps.radiology.models import DicomStudy
+from apps.radiology.models import DicomInstance, DicomStudy
 from apps.radiology.views import radiologist_may_access_patient
 
 from . import client, services
@@ -75,7 +77,9 @@ class StudyAnalysesView(APIView):
 
     def get(self, request, study_id):
         study = study_for_request(request, study_id)
-        analyses = study.ai_analyses.select_related('requested_by__user', 'reviewed_by__user').prefetch_related('lesions')
+        analyses = list(study.ai_analyses.select_related('requested_by__user', 'reviewed_by__user')
+                        .prefetch_related('lesions'))
+        services.fail_lost_runs(analyses)
         return Response({'series': services.ct_series(study),
                          'analyses': AIAnalysisSerializer(analyses, many=True).data})
 
@@ -200,6 +204,30 @@ class SegmentationView(APIView):
         analysis.seg_file.open('rb')
         return FileResponse(analysis.seg_file, as_attachment=True, filename=f'ai-analysis-{analysis.pk}-seg.dcm',
                             content_type='application/dicom')
+
+
+class LabelmapView(APIView):
+    """The AI segmentation as label images per CT slice, for the viewer overlay (see services.labelmap)."""
+    permission_classes = [IsAuthenticated, HasCapability('imaging.view')]
+
+    def get(self, request, pk):
+        try:
+            return Response(services.labelmap(analysis_for_request(request, pk)))
+        except services.AnalysisError as exc:
+            return bad_request(exc)
+
+
+class SegFileLabelmapView(APIView):
+    """A DICOM SEG file stored in a study, as label images per CT slice of the series it segments."""
+    permission_classes = [IsAuthenticated, HasCapability('imaging.view')]
+
+    def get(self, request, instance_id):
+        instance = get_object_or_404(DicomInstance, pk=instance_id)
+        study_for_request(request, instance.study_id)  # access to the study, else 403
+        try:
+            return Response(services.uploaded_seg_labelmap(instance))
+        except services.AnalysisError as exc:
+            return bad_request(exc)
 
 
 class ReportView(APIView):

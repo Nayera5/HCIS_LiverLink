@@ -7,13 +7,14 @@
 // viewer of the selected series (Stack / MPR / Volume rendering). The sidebar is opened and closed from the viewer's
 // tool bar; it only hides (stays mounted), so the selected series and the viewer state are kept.
 import { useCallback, useEffect, useState } from 'react'
-import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { getErrorMessage } from '../../api/auth'
 import { fetchDicomPreview, getDicomStudy } from '../../api/imaging'
 import { useApi } from '../../hooks/useApi'
 import { formatDate, formatDateTime } from '../../utils/format'
 import { BackIcon, ChevronIcon, SidebarIcon } from '../../viewer/icons'
 import { ORDERING_LABELS, defaultSeries, dicomDate, displayInstances, mprStatus, seriesLabel, viewModeFor } from '../../viewer/stack'
+import { useAiSegmentation } from '../../viewer/useAiSegmentation'
 import DicomWorkstation from './DicomWorkstation'
 import DicomStackViewport from './DicomStackViewport'
 import './DicomStudyViewer.css'
@@ -36,15 +37,23 @@ export default function DicomStudyViewerPage() {
   const { studyId } = useParams()
   const location = useLocation()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const loader = useCallback(() => getDicomStudy(studyId), [studyId])
   const { data, error, loading } = useApi(loader)
-  const [chosen, setChosen] = useState(null)
+  // ?series=<uid> (e.g. "View on images" of an AI analysis) opens that series first.
+  const [chosen, setChosen] = useState(() => searchParams.get('series'))
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [sections, setSections] = useState({ patient: true, series: true, metadata: false })
 
   const study = data?.study
   const seriesList = data?.series || []
-  const selected = seriesList.find((s) => s.series_instance_uid === chosen) || defaultSeries(seriesList)
+  // A DICOM SEG (AI segmentation) is not shown on its own: choosing it opens the CT series it segments, where the
+  // segmentation is drawn as an overlay.
+  const targetOf = (uid) => {
+    const source = seriesList.find((s) => s.series_instance_uid === uid)?.source_series_uid
+    return source && seriesList.some((s) => s.series_instance_uid === source) ? source : uid
+  }
+  const selected = seriesList.find((s) => s.series_instance_uid === targetOf(chosen)) || defaultSeries(seriesList)
   const toggleSection = (key) => setSections((s) => ({ ...s, [key]: !s[key] }))
 
   useEffect(() => {
@@ -71,7 +80,10 @@ export default function DicomStudyViewerPage() {
   return (
     <div className="dv-app">
       <header className="dv-header">
-        <button type="button" className="dv-back" onClick={() => navigate(backTarget(study, location.state))}>
+        <button type="button" className="dv-back" onClick={() => {
+          if (location.state?.backgroundLocation) navigate(-1)
+          else navigate(backTarget(study, location.state))
+        }}>
           <BackIcon size={16} /> Back to LiverLink
         </button>
         <div className="dv-brand" aria-hidden="true">
@@ -90,6 +102,8 @@ export default function DicomStudyViewerPage() {
             <div className="dv-series">
               {seriesList.map((series) => (
                 <SeriesCard key={series.series_instance_uid} series={series}
+                  overlayOf={targetOf(series.series_instance_uid) !== series.series_instance_uid
+                    ? seriesList.find((s) => s.series_instance_uid === targetOf(series.series_instance_uid)) : null}
                   active={selected?.series_instance_uid === series.series_instance_uid}
                   onSelect={() => setChosen(series.series_instance_uid)} />
               ))}
@@ -111,7 +125,10 @@ export default function DicomStudyViewerPage() {
           ) : !selected ? (
             message('None of this study\'s series can be shown yet. Open the sidebar and choose a series to see why.')
           ) : (
-            <SeriesView key={selected.series_instance_uid} series={selected} study={study} toolbarStart={sidebarToggle} />
+            <SeriesView key={selected.series_instance_uid} series={selected} study={study} toolbarStart={sidebarToggle}
+              segFiles={seriesList.filter((s) => s.source_series_uid === selected.series_instance_uid && s.instances?.length)
+                .map((s) => ({ seriesUid: s.series_instance_uid, instanceId: s.instances[0].instance_id, label: seriesLabel(s) }))}
+              preferredSeg={targetOf(chosen) === selected.series_instance_uid && targetOf(chosen) !== chosen ? chosen : null} />
           )}
         </main>
       </div>
@@ -200,9 +217,14 @@ const VIEW_MODES = [
  * mounted the first time MPR or Volume rendering is chosen and then kept, so its volume is built once per series.
  * `toolbarStart` (the sidebar toggle) is placed at the start of the viewer's tool bar.
  */
-function SeriesView({ series, study, toolbarStart }) {
+// `segFiles`: the stored DICOM SEG series of this series; `preferredSeg`: the one the user opened, shown first.
+function SeriesView({ series, study, toolbarStart, segFiles = [], preferredSeg = null }) {
   const [mode, setMode] = useState('stack')
   const [workstationOpened, setWorkstationOpened] = useState(false)
+  // The segmentation shown on this series (AI or a stored SEG file), on every mode; kept up to date while the AI runs.
+  const ai = useAiSegmentation(study?.study_id, series.series_instance_uid, segFiles, preferredSeg)
+  const [aiVisible, setAiVisible] = useState(true)
+  const aiProps = { ai, aiVisible, onToggleAi: () => setAiVisible((v) => !v) }
   const usable = series.supported && displayInstances(series).length > 0
   const volume = mprStatus(series)
   if (!usable) {
@@ -244,11 +266,13 @@ function SeriesView({ series, study, toolbarStart }) {
         </ul>
       )}
       <div className={`dv-modeview${current === 'stack' ? '' : ' is-hidden'}`}>
-        <DicomStackViewport series={series} study={study} toolbarStart={current === 'stack' ? toolbarStart : null} />
+        <DicomStackViewport series={series} study={study} toolbarStart={current === 'stack' ? toolbarStart : null}
+          active={current === 'stack'} {...aiProps} />
       </div>
       {volume.available && workstationOpened && (
         <div className={`dv-modeview${current === 'stack' ? ' is-hidden' : ''}`}>
-          <DicomWorkstation series={series} show3d={current === 'vr'} toolbarStart={current === 'stack' ? null : toolbarStart} />
+          <DicomWorkstation series={series} study={study} show3d={current === 'vr'} active={current !== 'stack'}
+            toolbarStart={current === 'stack' ? null : toolbarStart} {...aiProps} />
         </div>
       )}
     </>
@@ -256,7 +280,8 @@ function SeriesView({ series, study, toolbarStart }) {
 }
 
 /** Series card with a real thumbnail: the existing server preview of the series' middle slice. */
-function SeriesCard({ series, active, onSelect }) {
+// `overlayOf`: for a DICOM SEG, the CT series it segments (choosing the card opens that series with the overlay).
+function SeriesCard({ series, overlayOf = null, active, onSelect }) {
   const instances = displayInstances(series)
   const usable = series.supported && instances.length > 0
   const middleId = usable ? instances[Math.floor(instances.length / 2)].instance_id : null
@@ -280,18 +305,20 @@ function SeriesCard({ series, active, onSelect }) {
   }, [middleId])
 
   return (
-    <button type="button" className={`dv-card${active ? ' is-active' : ''}${usable ? '' : ' is-unsupported'}`}
+    <button type="button" className={`dv-card${active ? ' is-active' : ''}${usable || overlayOf ? '' : ' is-unsupported'}`}
       aria-pressed={active} onClick={onSelect}
-      title={usable ? ORDERING_LABELS[series.ordering] || '' : series.unsupported_reason}>
+      title={overlayOf ? `AI segmentation: opens ${seriesLabel(overlayOf)} with the segmentation drawn over it`
+        : usable ? ORDERING_LABELS[series.ordering] || '' : series.unsupported_reason}>
       <span className="dv-card__thumb">
-        {thumb ? <img src={thumb} alt="" /> : <span className="dv-card__placeholder">{usable ? '…' : 'N/A'}</span>}
+        {thumb ? <img src={thumb} alt="" /> : <span className="dv-card__placeholder">{usable ? '…' : overlayOf ? 'AI' : 'N/A'}</span>}
         <span className="dv-card__badge">{series.modality || '?'}</span>
       </span>
       <span className="dv-card__text">
         <span className="dv-card__name">{seriesLabel(series)}</span>
         <span className="dv-card__meta">{series.image_count} image{series.image_count === 1 ? '' : 's'}
           {series.slice_spacing_mm != null && ` · ${series.slice_spacing_mm} mm`}</span>
-        {!usable && <span className="dv-card__flag dv-card__flag--error">Not viewable</span>}
+        {overlayOf && <span className="dv-card__flag dv-card__flag--ok">Overlay on {seriesLabel(overlayOf)}</span>}
+        {!usable && !overlayOf && <span className="dv-card__flag dv-card__flag--error">Not viewable</span>}
         {usable && mprStatus(series).available && <span className="dv-card__flag dv-card__flag--ok">MPR · 3D</span>}
         {usable && series.warnings.length > 0 && (
           <span className="dv-card__flag" title={series.warnings.join('\n')}>

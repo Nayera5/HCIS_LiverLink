@@ -4,6 +4,7 @@ Standard library only (urllib), like radiology/dicom.py does for Orthanc.
 """
 import json
 import uuid
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -27,8 +28,16 @@ def _call(method, path, body=None, content_type=None, timeout=60):
     except HTTPError as exc:
         detail = exc.read().decode('utf-8', 'replace')[:500]
         raise AIServiceError(f'AI service answered {exc.code}: {detail}') from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise AIServiceError(f'AI service not reachable at {settings.AI_SERVICE_URL}: {exc}') from exc
+    except (URLError, TimeoutError, OSError, HTTPException) as exc:  # HTTPException: connection cut mid-answer
+        raise AIServiceError(f'AI service not reachable at {settings.AI_SERVICE_URL}: '
+                             f'{type(exc).__name__}: {exc}') from exc
+
+
+def _json(answer):
+    try:
+        return json.loads(answer)
+    except ValueError as exc:
+        raise AIServiceError(f'AI service answered something that is not JSON: {answer[:300]!r}') from exc
 
 
 def submit(zip_path, series_uid='', acquisition_number=''):
@@ -42,12 +51,12 @@ def submit(zip_path, series_uid='', acquisition_number=''):
                      'Content-Type: application/zip\r\n\r\n'.encode() + f.read() + b'\r\n')
     parts.append(f'--{boundary}--\r\n'.encode())
     answer = _call('POST', '/jobs', b''.join(parts), f'multipart/form-data; boundary={boundary}', timeout=300)
-    return json.loads(answer)
+    return _json(answer)
 
 
 def get_job(job_id):
     """The job: {'status': queued|running|completed|failed, 'step', 'result', 'error', ...}."""
-    return json.loads(_call('GET', f'/jobs/{job_id}'))
+    return _json(_call('GET', f'/jobs/{job_id}'))
 
 
 def download(job_id, name):

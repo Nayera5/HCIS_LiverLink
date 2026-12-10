@@ -7,40 +7,50 @@
 // Window/Level, presets and invert work on the original pixel values (HU for CT) in the browser. Presets,
 // the default pixel range and the filter list come from the existing /info/ endpoint (enhance.py), and the
 // filters reuse the existing server-side /preview/ pipeline: a filtered view shows that PNG of the slice.
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Enums as CoreEnums, RenderingEngine, eventTarget } from '@cornerstonejs/core'
 import {
-  Enums as ToolEnums, PanTool, StackScrollTool, ToolGroupManager, WindowLevelTool, ZoomTool, utilities as toolUtilities,
+  Enums as ToolEnums, PanTool, StackScrollTool, ToolGroupManager, WindowLevelTool, ZoomTool, annotation as csAnnotation,
+  utilities as toolUtilities,
 } from '@cornerstonejs/tools'
 import { fetchDicomInfo, fetchDicomPreview } from '../../api/imaging'
 import { formatDate } from '../../utils/format'
+import { drawStackOverlay } from '../../viewer/aiOverlay'
 import { imageIdFor, initCornerstone } from '../../viewer/cornerstone'
 import {
   FirstIcon, InvertIcon, LastIcon, NextIcon, PanIcon, PrevIcon, ResetIcon, RotateLeftIcon, RotateRightIcon,
   WindowLevelIcon, ZoomIcon, ZoomInIcon, ZoomOutIcon,
 } from '../../viewer/icons'
+import { ANNOTATION_TOOLS, annotationToolName, deleteAnnotations } from '../../viewer/annotations'
 import { dicomDate, displayInstances, seriesLabel, voiFromWindow, windowFromVoi } from '../../viewer/stack'
+import AiSegmentationSection from './AiSegmentationSection'
+import AnnotationPanel from './AnnotationPanel'
 
 const VIEWPORT_ID = 'liverlink-stack'
 const TOOLS = { wl: WindowLevelTool.toolName, pan: PanTool.toolName, zoom: ZoomTool.toolName }
 const MODE_LABELS = { wl: 'Window/Level', pan: 'Pan', zoom: 'Zoom' }
 const MODE_ICONS = { wl: WindowLevelIcon, pan: PanIcon, zoom: ZoomIcon }
 const PRESET_LABELS = { liver: 'Liver', vessels: 'Vessels (CTA)', abdomen: 'Abdomen', lung: 'Lung', bone: 'Bone' }
+const ANNOTATION_NAMES = ANNOTATION_TOOLS.map((t) => t.tool.toolName)
 const NO_FILTER = { filter: 'none', strength: 0.5 }
 const FILTER_DELAY_MS = 250
 
-/** Left button gets `mode`; middle is always Pan, right always Zoom (unless already on the left). */
+/**
+ * Left button gets `mode` (a viewing tool, or an annotation tool's key); middle is always Pan, right always Zoom
+ * (unless already on the left). Annotation tools not on the left stay passive: their drawings show and stay editable.
+ */
 function applyMode(toolGroup, mode) {
   const { Primary, Secondary, Auxiliary } = ToolEnums.MouseBindings
-  Object.values(TOOLS).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
+  Object.values(TOOLS).concat(ANNOTATION_NAMES).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
   const bindings = { [TOOLS.wl]: [], [TOOLS.pan]: [{ mouseButton: Auxiliary }], [TOOLS.zoom]: [{ mouseButton: Secondary }] }
-  bindings[TOOLS[mode]].push({ mouseButton: Primary })
+  const primary = TOOLS[mode] || annotationToolName(mode) || TOOLS.wl
+  bindings[primary] = [...(bindings[primary] || []), { mouseButton: Primary }]
   Object.entries(bindings).forEach(([name, list]) => list.length && toolGroup.setToolActive(name, { bindings: list }))
 }
 
 /** While the server-enhanced preview is shown: only Window/Level on the left button (pan/zoom cannot apply to it). */
 function applyEnhancedPreviewMode(toolGroup) {
-  Object.values(TOOLS).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
+  Object.values(TOOLS).concat(ANNOTATION_NAMES).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
   toolGroup.setToolActive(TOOLS.wl, { bindings: [{ mouseButton: ToolEnums.MouseBindings.Primary }] })
 }
 
@@ -58,11 +68,16 @@ function loadErrorMessage(error) {
  * Mount one per series (the page passes key={series uid}): all per-series state starts fresh on a new series.
  */
 // `toolbarStart`: controls the page puts at the start of the tool bar (the sidebar toggle).
-export default function DicomStackViewport({ series, study = null, toolbarStart = null }) {
+// `active`: this viewer is the one on screen (false while MPR / Volume rendering is shown instead).
+// `ai` (from useAiSegmentation), `aiVisible` and `onToggleAi`: the AI segmentation overlay, shared with MPR mode.
+export default function DicomStackViewport({
+  series, study = null, toolbarStart = null, active = true, ai = null, aiVisible = true, onToggleAi = () => {},
+}) {
   const uid = useId().replace(/:/g, '')
   const engineId = `liverlink-engine-${uid}`
   const toolGroupId = `liverlink-tools-${uid}`
   const elementRef = useRef(null)
+  const overlayRef = useRef(null)
   const viewportRef = useRef(null)
   const toolGroupRef = useRef(null)
   const defaultVoiRef = useRef(null)
@@ -83,9 +98,14 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
   const [filtered, setFiltered] = useState({ key: '', url: '' })
   const [filtering, setFiltering] = useState(false)
 
-  const instances = displayInstances(series)
+  const instances = useMemo(() => displayInstances(series), [series])
   const count = instances.length
   const current = instances[Math.min(index, Math.max(0, count - 1))]
+  // Slices for the annotation panel: image id <-> stored instance, in display order.
+  const slices = useMemo(() => displayInstances(series).map((item, k) => ({
+    imageId: imageIdFor(item.file_url), instanceId: item.instance_id, label: `slice ${k + 1}`,
+  })), [series])
+  const annotating = Boolean(annotationToolName(mode))
 
   // --- Rendering engine and tools: created once per mount, destroyed on unmount (StrictMode-safe).
   useEffect(() => {
@@ -98,7 +118,7 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
         engine = new RenderingEngine(engineId)
         engine.enableElement({ viewportId: VIEWPORT_ID, type: CoreEnums.ViewportType.STACK, element })
         const toolGroup = ToolGroupManager.createToolGroup(toolGroupId)
-        Object.values(TOOLS).concat(StackScrollTool.toolName).forEach((name) => toolGroup.addTool(name))
+        Object.values(TOOLS).concat(StackScrollTool.toolName, ANNOTATION_NAMES).forEach((name) => toolGroup.addTool(name))
         toolGroup.addViewport(VIEWPORT_ID, engineId)
         toolGroup.setToolActive(StackScrollTool.toolName, { bindings: [{ mouseButton: ToolEnums.MouseBindings.Wheel }] })
         applyMode(toolGroup, 'wl')
@@ -247,6 +267,25 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
     if (filteredUrlRef.current) URL.revokeObjectURL(filteredUrlRef.current)
   }, [])
 
+  // --- AI segmentation overlay: the labels of the shown slice, redrawn after every render (slice, pan, zoom…).
+  // Hidden on the server-enhanced preview, which is not drawn by the viewport.
+  const labelmap = ai?.state === 'ready' ? ai.labelmap : null
+  const overlayOn = Boolean(labelmap) && aiVisible && !filterOn
+  useEffect(() => {
+    const element = elementRef.current
+    const canvas = overlayRef.current
+    if (!engineState.ready || !element || !canvas) return undefined
+    const draw = () => {
+      const viewport = viewportRef.current
+      const instanceId = overlayOn ? instances[viewport?.getCurrentImageIdIndex() ?? -1]?.instance_id : null
+      drawStackOverlay(canvas, viewport, instanceId != null ? labelmap.slices.get(instanceId) : null,
+        labelmap || { columns: 0, rows: 0 })
+    }
+    draw()
+    element.addEventListener(CoreEnums.Events.IMAGE_RENDERED, draw)
+    return () => element.removeEventListener(CoreEnums.Events.IMAGE_RENDERED, draw)
+  }, [engineState.ready, overlayOn, labelmap, instances])
+
   const shownError = noImages ? 'This series has no image file available.' : loadError
 
   // --- Controls.
@@ -316,6 +355,15 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
   })
 
   const onKeyDown = (event) => {
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      const selected = csAnnotation.selection.getAnnotationsSelected?.() || []
+      if (selected.length) {
+        deleteAnnotations(selected, elementRef.current) // undoable
+        viewportRef.current?.render()
+        event.preventDefault()
+      }
+      return
+    }
     const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1, PageUp: -10, PageDown: 10 }[event.key]
     if (step) goTo(index + step)
     else if (event.key === 'Home') goTo(0)
@@ -384,7 +432,22 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
               </button>
             </>
           ) : (
-            <span className="dv-chip">Original DICOM</span>
+            <>
+              {annotating && (
+                <>
+                  <span className="dv-chip dv-chip--accent">
+                    Annotating · {ANNOTATION_TOOLS.find((t) => t.key === mode)?.label}
+                  </span>
+                  <button type="button" className="dv-link" onClick={() => chooseMode('wl')}>Stop</button>
+                </>
+              )}
+              <span className="dv-chip">Original DICOM</span>
+            </>
+          )}
+          {labelmap && (
+            <button type="button" className={`dv-tool${aiVisible ? ' is-active' : ''}`} aria-pressed={aiVisible}
+              disabled={filterOn} title={filterOn ? 'Not shown on the enhanced preview' : 'Show or hide the AI segmentation (liver and lesions)'}
+              onClick={onToggleAi}><span>AI overlay</span></button>
           )}
         </div>
       </div>
@@ -394,6 +457,7 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
           <div ref={elementRef} className="dv-element" tabIndex={0} onKeyDown={onKeyDown}
             onContextMenu={(event) => event.preventDefault()}
             aria-label={`DICOM image, slice ${count ? index + 1 : 0} of ${count}`} />
+          <canvas ref={overlayRef} className="dv-ai-overlay" aria-hidden="true" />
           {filterOn && filteredUrl && <img className="dv-filtered" src={filteredUrl} alt="Enhanced DICOM slice" />}
           {filterOn && !filteredUrl && !shownError && (
             <div className="dv-cover">Rendering the enhanced preview of slice {index + 1}…</div>
@@ -488,13 +552,24 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
             </section>
           )}
 
+          {ai && <AiSegmentationSection ai={ai} visible={aiVisible} onToggle={onToggleAi} />}
+
+          <AnnotationPanel study={study} series={series} getElement={() => elementRef.current} slices={slices}
+            keyImage={slices[Math.min(index, Math.max(0, count - 1))]} ready={!disabled} disabled={filterOn} active={active}
+            tool={annotating ? mode : null} onChooseTool={(key) => chooseMode(key || 'wl')}
+            onGoTo={(item) => {
+              const at = slices.findIndex((s) => s.imageId === item.metadata?.referencedImageId)
+              if (at >= 0) goTo(at)
+            }}
+            onRender={() => viewportRef.current?.render()} />
+
           <section className="dv-section dv-section--help">
-            <h3 className="dv-section__title">Mouse &amp; keys</h3>
-            <p className="dv-note">
+            {/* <h3 className="dv-section__title">Mouse &amp; keys</h3> */}
+            {/* <p className="dv-note">
               {filterOn
                 ? 'Wheel / ↑ ↓: slice · Left drag: window/level (the preview is re-rendered)'
                 : `Wheel / ↑ ↓: slice · Left drag: ${MODE_LABELS[mode]} · Middle drag: pan · Right drag: zoom · Home / End: first / last`}
-            </p>
+            </p> */}
           </section>
         </aside>
       </div>

@@ -6,25 +6,32 @@
 // orientation, unique regular positions, same size and pixel spacing, no sideways drift, ≥ 10 CT slices, all files).
 //
 // 2D views (MPR): Crosshairs = the same anatomical point in all three (drag the lines); wheel / slider = slices of that
-// view (the others follow through the crosshairs); Window/Level and invert are synchronised; zoom and pan act on the
-// view under the mouse; Reset restores all. 3D view: volume rendering of the same volume with CT presets; its own tools
-// (rotate, zoom, pan) and no crosshairs or W/L sync. Enhancement filters (SimpleITK, server-side) work on stored 2D
-// slices, so they are offered for the axial view when the series was acquired axially (it then shows stored slices).
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+// view (the others follow through the crosshairs); Window/Level is per view: a mouse drag changes only the view under
+// the mouse, and the Image panel changes the view chosen in its dropdown (or all three with "All"); invert applies to
+// all three; zoom and pan act on the view under the mouse; Reset restores all. 3D view: volume rendering of the same
+// volume with CT presets; its own tools (rotate, zoom, pan). Enhancement filters (SimpleITK, server-side) work on stored
+// 2D slices, so they are offered for the axial view when the series was acquired axially (it then shows stored slices).
+// Annotations and measurements: the same tools and panel as the stack viewer, on the three 2D views; drawings keep
+// their plane, and the annotated image is taken from the 2D view last worked in.
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   Enums as CoreEnums, RenderingEngine, cache, eventTarget, setVolumesForViewports, utilities as csUtilities, volumeLoader,
 } from '@cornerstonejs/core'
 import {
-  CrosshairsTool, Enums as ToolEnums, PanTool, StackScrollTool, SynchronizerManager, ToolGroupManager,
-  TrackballRotateTool, WindowLevelTool, ZoomTool, synchronizers,
+  CrosshairsTool, Enums as ToolEnums, PanTool, StackScrollTool, ToolGroupManager, TrackballRotateTool, WindowLevelTool,
+  ZoomTool, annotation as csAnnotation,
 } from '@cornerstonejs/tools'
 import { fetchDicomInfo, fetchDicomPreview } from '../../api/imaging'
+import { addAiOverlay, removeAiOverlay, setAiOverlayVisible } from '../../viewer/aiOverlay'
 import { imageIdFor, initCornerstone } from '../../viewer/cornerstone'
+import AiSegmentationSection from './AiSegmentationSection'
 import { InvertIcon, PanIcon, ResetIcon, WindowLevelIcon, ZoomIcon, ZoomInIcon, ZoomOutIcon } from '../../viewer/icons'
+import { ANNOTATION_TOOLS, annotationToolName, deleteAnnotations, navigateToAnnotation } from '../../viewer/annotations'
 import {
-  clampSplit, instanceAtVolumeIndex, isAxialAcquisition, seriesLabel, voiFromWindow, volumeIdFor, volumeInstances,
-  windowFromVoi,
+  clampSplit, displayInstances, instanceAtVolumeIndex, isAxialAcquisition, seriesLabel, voiFromWindow, volumeIdFor,
+  volumeInstances, windowFromVoi,
 } from '../../viewer/stack'
+import AnnotationPanel from './AnnotationPanel'
 
 // One subtle light grey for every crosshair line and panel label: visible on black, not glaring.
 const VIEW_COLOR = 'rgb(196, 202, 212)'
@@ -42,8 +49,12 @@ const TOOLS = {
   crosshairs: CrosshairsTool.toolName, wl: WindowLevelTool.toolName, pan: PanTool.toolName, zoom: ZoomTool.toolName,
 }
 const MODE_LABELS = { crosshairs: 'Crosshairs', wl: 'Window/Level', pan: 'Pan', zoom: 'Zoom' }
+const ANNOTATION_NAMES = ANNOTATION_TOOLS.map((t) => t.tool.toolName)
 const PRESET_LABELS = { liver: 'Liver', vessels: 'Vessels (CTA)', abdomen: 'Abdomen', lung: 'Lung', bone: 'Bone' }
 const NO_FILTER = { filter: 'none', strength: 0.5 }
+// Image panel Window/Level target: one 2D view, or all three together (panel controls only, never the mouse).
+const WL_TARGETS = [...VIEWS.map((v) => ({ key: v.key, label: v.label, views: [v.key] })),
+  { key: 'all', label: 'All', views: VIEWS.map((v) => v.key) }]
 const FILTER_DELAY_MS = 250
 
 function CrosshairsIcon(props) {
@@ -64,12 +75,16 @@ function MaximizeIcon({ restore, ...props }) {
 }
 const MODE_ICONS = { crosshairs: CrosshairsIcon, wl: WindowLevelIcon, pan: PanIcon, zoom: ZoomIcon }
 
-/** 2D views: left button gets `mode`; middle is always Pan, right always Zoom (unless already on the left). */
+/**
+ * 2D views: left button gets `mode` (a viewing tool or an annotation tool's key); middle is always Pan, right always
+ * Zoom (unless already on the left). Annotation tools not on the left stay passive: drawings show and stay editable.
+ */
 function applyMode(toolGroup, mode) {
   const { Primary, Secondary, Auxiliary } = ToolEnums.MouseBindings
-  Object.values(TOOLS).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
+  Object.values(TOOLS).concat(ANNOTATION_NAMES).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
   const bindings = { [TOOLS.crosshairs]: [], [TOOLS.wl]: [], [TOOLS.pan]: [{ mouseButton: Auxiliary }], [TOOLS.zoom]: [{ mouseButton: Secondary }] }
-  bindings[TOOLS[mode]].push({ mouseButton: Primary })
+  const primary = TOOLS[mode] || annotationToolName(mode) || TOOLS.crosshairs
+  bindings[primary] = [...(bindings[primary] || []), { mouseButton: Primary }]
   Object.entries(bindings).forEach(([name, list]) => list.length && toolGroup.setToolActive(name, { bindings: list }))
 }
 
@@ -77,12 +92,16 @@ function applyMode(toolGroup, mode) {
  * `show3d`: Volume Rendering mode (axial, sagittal, coronal + 3D); false = MPR mode (the three 2D views only).
  * The component stays mounted when the mode changes, so the volume is built once per series.
  */
-export default function DicomWorkstation({ series, show3d = true, toolbarStart = null }) {
+// `active`: the workstation is on screen (false while the stack viewer is shown instead).
+// `ai` (from useAiSegmentation), `aiVisible` and `onToggleAi`: the AI segmentation overlay, shared with Stack mode.
+export default function DicomWorkstation({
+  series, study = null, show3d = true, active = true, toolbarStart = null,
+  ai = null, aiVisible = true, onToggleAi = () => {},
+}) {
   const uid = useId().replace(/:/g, '')
   const engineId = `liverlink-ws-${uid}`
   const toolGroupId = `liverlink-ws-2d-${uid}`
   const toolGroup3dId = `liverlink-ws-3d-${uid}`
-  const syncId = `liverlink-ws-voi-${uid}`
   const viewportId = useCallback((key) => `${engineId}-${key}`, [engineId])
   const volumeId = volumeIdFor(series)
   const elements = useRef({})
@@ -98,7 +117,9 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   const [slices, setSlices] = useState({})
   const [axialInstanceId, setAxialInstanceId] = useState(null)
   const [mode, setMode] = useState('crosshairs')
-  const [win, setWin] = useState(null)
+  // Window/Level of each 2D view ({ axial, sagittal, coronal }); the Image panel edits the dropdown's target.
+  const [wins, setWins] = useState({})
+  const [wlTarget, setWlTarget] = useState('axial')
   const [invert, setInvert] = useState(false)
   const [info, setInfo] = useState(null)
   const [loadError, setLoadError] = useState('')
@@ -108,20 +129,42 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   const [enhance, setEnhance] = useState(NO_FILTER)
   const [filtered, setFiltered] = useState({ key: '', url: '' })
   const [filtering, setFiltering] = useState(false)
+  const [overlay, setOverlay] = useState({ state: 'none', error: '' }) // the AI overlay on the 2D views
+  const segmentationId = `liverlink-ai-${uid}`
+  // The 2D view last worked in: its image is saved with an annotation.
+  const [annotView, setAnnotView] = useState('axial')
 
   const ready = phase.state === 'ready'
+  // Slices for the annotation panel: the same image ids and labels as the stack viewer.
+  const panelSlices = useMemo(() => displayInstances(series).map((item, k) => ({
+    imageId: imageIdFor(item.file_url), instanceId: item.instance_id, label: `slice ${k + 1}`,
+  })), [series])
   const views2d = () => VIEWS.map((v) => engineRef.current?.getViewport(viewportId(v.key))).filter(Boolean)
 
   const syncWindow = useCallback(() => {
-    const voi = engineRef.current?.getViewport(viewportId('axial'))?.getProperties?.(volumeId)?.voiRange
-    if (voi) setWin(windowFromVoi(voi))
+    const next = {}
+    VIEWS.forEach((v) => {
+      const voi = engineRef.current?.getViewport(viewportId(v.key))?.getProperties?.(volumeId)?.voiRange
+      if (voi) next[v.key] = windowFromVoi(voi)
+    })
+    setWins(next)
   }, [viewportId, volumeId])
 
   const syncSlices = useCallback(() => {
     const next = {}
     VIEWS.forEach((v) => {
       const viewport = engineRef.current?.getViewport(viewportId(v.key))
-      if (viewport?.getNumberOfSlices) next[v.key] = { index: viewport.getSliceIndex(), count: viewport.getNumberOfSlices() }
+      if (!viewport?.getNumberOfSlices) return
+      next[v.key] = { index: viewport.getSliceIndex(), count: viewport.getNumberOfSlices(), instanceId: null }
+      // The stored slice it shows, when the view is in the plane the series was acquired in.
+      const normal = viewport.getCamera?.()?.viewPlaneNormal
+      const acquired = series.slice_normal
+      const imageIdsOfVolume = cache.getVolume(volumeId)?.imageIds
+      if (normal && acquired && imageIdsOfVolume && viewport.getCurrentImageIdIndex
+        && Math.abs(normal[0] * acquired[0] + normal[1] * acquired[1] + normal[2] * acquired[2]) > 0.99) {
+        next[v.key].instanceId = instanceAtVolumeIndex(series, imageIdsOfVolume, viewport.getCurrentImageIdIndex(volumeId),
+          (item) => imageIdFor(item.file_url))?.instance_id ?? null
+      }
     })
     setSlices(next)
     // The stored slice shown in the axial view (for the server-side enhancement of that slice).
@@ -134,7 +177,7 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
     }
   }, [viewportId, volumeId, series])
 
-  // --- Engine, 3 orthographic views, tools, W/L synchroniser and the volume (once per mount; the 3D view is added
+  // --- Engine, 3 orthographic views, tools and the volume (once per mount; the 3D view is added
   //     lazily below, the first time Volume Rendering mode is shown).
   useEffect(() => {
     let cancelled = false
@@ -152,7 +195,7 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
         engineRef.current = engine
 
         const toolGroup = ToolGroupManager.createToolGroup(toolGroupId)
-        ;[TOOLS.wl, TOOLS.pan, TOOLS.zoom, StackScrollTool.toolName].forEach((name) => toolGroup.addTool(name))
+        ;[TOOLS.wl, TOOLS.pan, TOOLS.zoom, StackScrollTool.toolName, ...ANNOTATION_NAMES].forEach((name) => toolGroup.addTool(name))
         toolGroup.addTool(TOOLS.crosshairs, {
           getReferenceLineColor: (id) => colorOf[id] || VIEW_COLOR,
           getReferenceLineControllable: () => true,
@@ -162,18 +205,13 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
         ids2d.forEach((id) => toolGroup.addViewport(id, engineId))
         toolGroup.setToolActive(StackScrollTool.toolName, { bindings: [{ mouseButton: ToolEnums.MouseBindings.Wheel }] })
         toolGroupRef.current = toolGroup
-
-        const voiSync = synchronizers.createVOISynchronizer(syncId, { syncInvertState: true, syncColormap: false })
-        ids2d.forEach((id) => voiSync.add({ renderingEngineId: engineId, viewportId: id })) // 2D only: 3D uses presets
+        // No W/L synchroniser: each 2D view has its own volume actor, so Window/Level stays per view.
 
         // One volume from this series' slices only, in the backend's spatial order.
         const imageIds = volumeInstances(series).map((item) => imageIdFor(item.file_url))
         setPhase({ state: 'loading', error: '' })
         const volume = await volumeLoader.createAndCacheVolume(volumeId, { imageIds })
-        if (cancelled) {
-          cache.removeVolumeLoadObject(volumeId)
-          return
-        }
+        if (cancelled) return
         volume.load()
         await setVolumesForViewports(engine, [{ volumeId }], ids2d)
         if (cancelled) return
@@ -189,17 +227,13 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
       })
     return () => {
       cancelled = true
-      SynchronizerManager.destroySynchronizer(syncId)
       ToolGroupManager.destroyToolGroup(toolGroupId)
       if (ToolGroupManager.getToolGroup(toolGroup3dId)) ToolGroupManager.destroyToolGroup(toolGroup3dId)
       engine?.destroy()
       engineRef.current = null
       toolGroupRef.current = null
-      try {
-        cache.removeVolumeLoadObject(volumeId) // free the volume's memory when leaving this series
-      } catch { /* never cached */ }
     }
-  }, [engineId, toolGroupId, toolGroup3dId, syncId, viewportId, volumeId, series])
+  }, [engineId, toolGroupId, toolGroup3dId, viewportId, volumeId, series])
 
   // --- 3D view: added to the same engine and volume the first time Volume Rendering mode is shown, then kept, so
   //     switching between MPR and Volume Rendering never rebuilds the volume. A failure leaves the 2D views working.
@@ -239,6 +273,35 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
       })
   }, [want3d, viewportId, toolGroup3dId, engineId, volumeId])
 
+  // --- AI segmentation overlay: the series' AI segmentation (loaded by the page) on the three 2D views.
+  const labelmap = ai?.state === 'ready' ? ai.labelmap : null
+  useEffect(() => {
+    if (!ready || !labelmap) return undefined
+    let active = true
+    const ids2d = VIEWS.map((v) => viewportId(v.key))
+    const imageIds = cache.getVolume(volumeId)?.imageIds || []
+    const indexOf = new Map(volumeInstances(series).map((item) => [item.instance_id, imageIds.indexOf(imageIdFor(item.file_url))]))
+    addAiOverlay({ volumeId, segmentationId, viewportIds: ids2d, labelmap, volumeIndexOf: (id) => indexOf.get(id) ?? -1 })
+      .then(() => {
+        if (!active) return
+        engineRef.current?.render()
+        setOverlay({ state: 'ready', error: '' })
+      })
+      .catch((error) => active && setOverlay({ state: 'error', error: error?.message || 'The AI segmentation could not be shown.' }))
+    return () => {
+      active = false
+      setOverlay({ state: 'none', error: '' })
+      removeAiOverlay(segmentationId)
+    }
+  }, [ready, labelmap, series, volumeId, viewportId, segmentationId])
+
+  useEffect(() => {
+    if (overlay.state !== 'ready') return
+    setAiOverlayVisible(VIEWS.map((v) => viewportId(v.key)), segmentationId, aiVisible)
+    engineRef.current?.render()
+  }, [overlay.state, aiVisible, viewportId, segmentationId])
+  const aiShown = overlay.state === 'error' ? { ...ai, state: 'error', error: overlay.error } : ai
+
   // --- Volume streaming progress and load errors.
   useEffect(() => {
     const onModified = (event) => {
@@ -264,7 +327,7 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
     }
   }, [volumeId, series])
 
-  // --- Slice positions and W/L of the 2D views (mouse, wheel, crosshairs and synchroniser changes).
+  // --- Slice positions and per-view W/L of the 2D views (mouse, wheel, crosshairs, panel).
   useEffect(() => {
     if (!ready) return undefined
     const nodes = VIEWS.map((v) => elements.current[v.key]).filter(Boolean)
@@ -308,11 +371,13 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
     return () => { active = false }
   }, [firstInstanceId])
 
-  // --- Axial enhancement: the existing server pipeline (SimpleITK) renders the stored slice shown in the axial view.
+  // --- Axial enhancement: the existing server pipeline (SimpleITK) renders the stored slice shown in the axial view
+  //     with the axial view's own window / level.
   const canEnhance = isAxialAcquisition(series)
   const filterOn = canEnhance && enhance.filter !== 'none'
+  const axialWin = wins.axial
   const filterKey = filterOn && axialInstanceId
-    ? JSON.stringify([axialInstanceId, { wc: win?.center, ww: win?.width, filter: enhance.filter, strength: enhance.strength, invert }])
+    ? JSON.stringify([axialInstanceId, { wc: axialWin?.center, ww: axialWin?.width, filter: enhance.filter, strength: enhance.strength, invert }])
     : ''
   useEffect(() => {
     if (!filterKey) return undefined
@@ -350,13 +415,31 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
     views2d().forEach(action)
     render()
   }
+  // Image panel Window/Level: applies to the dropdown's target only (one view, or all three with "All"). Mouse
+  // Window/Level is not affected: the WindowLevel tool always changes only the view under the mouse.
+  const target = WL_TARGETS.find((t) => t.key === wlTarget) || WL_TARGETS[0]
+  const targetWins = target.views.map((key) => wins[key]).filter(Boolean)
+  const win = targetWins[0] || null // shown in the panel ("All": the axial view's values)
+  const sameWin = (a, b) => Math.round(a.center) === Math.round(b.center) && Math.round(a.width) === Math.round(b.width)
+  const mixedWin = targetWins.some((w) => !sameWin(w, win))
   const setWindow = (next) => {
-    withViews((viewport) => viewport.setProperties({ voiRange: voiFromWindow(next) }, volumeId))
-    setWin({ center: next.center, width: Math.max(1, next.width) })
+    if (!ready) return
+    const value = { center: next.center, width: Math.max(1, next.width) }
+    target.views.forEach((key) => {
+      const viewport = engineRef.current?.getViewport(viewportId(key))
+      if (viewport) viewport.setProperties({ voiRange: voiFromWindow(value) }, volumeId)
+    })
+    render()
+    setWins((current) => ({ ...current, ...Object.fromEntries(target.views.map((key) => [key, value])) }))
   }
   const applyPreset = (key) => {
     if (key === 'default') {
-      if (defaultVoiRef.current) withViews((viewport) => viewport.setProperties({ voiRange: defaultVoiRef.current }, volumeId))
+      if (ready && defaultVoiRef.current) {
+        target.views.forEach((view) => {
+          engineRef.current?.getViewport(viewportId(view))?.setProperties({ voiRange: defaultVoiRef.current }, volumeId)
+        })
+        render()
+      }
       syncWindow()
     } else if (info?.presets?.[key]) {
       setWindow(info.presets[key])
@@ -403,6 +486,21 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   }
   const toggleMaximize = (key) => setMaximized((current) => (current === key ? null : key))
 
+  // --- Annotations: Delete removes the selected drawing; the panel jumps to a drawing's view and slice.
+  const onViewKeyDown = (event) => {
+    if (event.key !== 'Delete' && event.key !== 'Backspace') return
+    const selected = csAnnotation.selection.getAnnotationsSelected?.() || []
+    if (!selected.length) return
+    deleteAnnotations(selected, event.currentTarget) // undoable
+    render()
+    event.preventDefault()
+  }
+  const goToAnnotation = (item) => {
+    if (!ready) return
+    navigateToAnnotation(item, views2d())
+    syncSlices()
+  }
+
   // Splitters: drag the vertical / horizontal divider to resize the columns / rows.
   const dragSplit = (axis) => (event) => {
     const grid = gridRef.current
@@ -433,10 +531,18 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   }
 
   const range = info ? Math.max(1, info.max_value - info.min_value) : null
-  const activePreset = info && win ? (
+  const activePreset = info && win && !mixedWin ? (
     Object.entries(info.presets || {}).find(([, w]) =>
       Math.round(w.center) === Math.round(win.center) && Math.round(w.width) === Math.round(win.width))?.[0] || 'custom'
   ) : 'custom'
+  const annotating = Boolean(annotationToolName(mode))
+  const annotLabel = VIEWS.find((v) => v.key === annotView)?.label || 'Axial'
+  const annotSlice = slices[annotView]
+  const annotInstance = annotSlice?.instanceId ? panelSlices.find((s) => s.instanceId === annotSlice.instanceId) : null
+  const keyImage = annotInstance || {
+    imageId: null, instanceId: null,
+    label: `${annotLabel} view${annotSlice ? ` · slice ${annotSlice.index + 1}` : ''}`,
+  }
   const loadingVolume = progress.total > 0 && progress.done < progress.total
   const volume = series.volume || {}
   // The 3D panel exists only in Volume Rendering mode: a maximized 3D view is ignored in MPR mode.
@@ -475,8 +581,23 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
           <button type="button" className="dv-tool" disabled={!ready} title="Reset all views"
             onClick={resetAll}><ResetIcon /><span>Reset all</span></button>
         </div>
+        {overlay.state === 'ready' && (
+          <>
+            <span className="dv-toolbar__sep" aria-hidden="true" />
+            <button type="button" className={`dv-tool${aiVisible ? ' is-active' : ''}`} aria-pressed={aiVisible}
+              title="Show or hide the AI segmentation (liver and lesions) on the 2D views"
+              onClick={onToggleAi}><span>AI overlay</span></button>
+          </>
+        )}
         <div className="dv-toolbar__status" aria-live="polite">
-          {win && <span className="dv-chip">W {Math.round(win.width)} / L {Math.round(win.center)}</span>}
+          {annotating && (
+            <>
+              <span className="dv-chip dv-chip--accent">Annotating · {ANNOTATION_TOOLS.find((t) => t.key === mode)?.label}</span>
+              <button type="button" className="dv-link" onClick={() => setMode('crosshairs')}>Stop</button>
+            </>
+          )}
+          {win && <span className="dv-chip" title="Window/Level target of the Image panel">
+            {target.label} · {mixedWin ? 'different per view' : `W ${Math.round(win.width)} / L ${Math.round(win.center)}`}</span>}
           {loadingVolume
             ? <span className="dv-chip dv-chip--warn">Loading volume {progress.done} / {progress.total}</span>
             : ready && <span className="dv-chip">Volume · {progress.total} slices</span>}
@@ -493,12 +614,16 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
             const s = slices[v.key]
             const isMax = maxKey === v.key
             const showEnhanced = v.key === 'axial' && filterOn
+            const w = wins[v.key]
+            const isTarget = target.views.includes(v.key) // outlined: the Image panel's Window/Level target
             return (
-              <section key={v.key} className={`dv-pane dv-pane--${v.area}${isMax ? ' is-max' : ''}`}
-                style={{ '--pane-color': v.color }} aria-label={`${v.label} view`}>
+              <section key={v.key} className={`dv-pane dv-pane--${v.area}${isMax ? ' is-max' : ''}${isTarget ? ' is-active' : ''}${annotView === v.key ? ' is-annot' : ''}`}
+                style={{ '--pane-color': v.color }} aria-label={`${v.label} view`} onPointerDownCapture={() => setAnnotView(v.key)}>
                 <header className="dv-pane__head" onDoubleClick={() => toggleMaximize(v.key)}>
                   <span className="dv-pane__title">{v.label}</span>
                   {s && <span className="dv-pane__meta">{s.index + 1} / {s.count}</span>}
+                  {w && <span className="dv-pane__meta" title={`${v.label} window / level`}>
+                    W {Math.round(w.width)} / L {Math.round(w.center)}</span>}
                   {showEnhanced && <span className="dv-pane__flag">Enhanced (server){filtering ? ' …' : ''}</span>}
                   <span className="dv-pane__spacer" />
                   <button type="button" className="dv-pane__btn" disabled={!ready} title={`Reset ${v.label} view`}
@@ -509,8 +634,8 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
                   </button>
                 </header>
                 <div className="dv-pane__body">
-                  <div ref={(node) => { elements.current[v.key] = node }} className="dv-element"
-                    onContextMenu={(event) => event.preventDefault()} />
+                  <div ref={(node) => { elements.current[v.key] = node }} className="dv-element" tabIndex={0}
+                    onKeyDown={onViewKeyDown} onContextMenu={(event) => event.preventDefault()} />
                   {showEnhanced && filteredUrl && <img className="dv-filtered" src={filteredUrl} alt="Enhanced axial slice" />}
                   {s && s.count > 1 && (
                     <input type="range" className="dv-pane__slider" min="0" max={s.count - 1} step="1" value={s.index}
@@ -567,7 +692,13 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
         {panelOpen && (
           <aside className="dv-panel dv-panel--right" aria-label="Image adjustments">
             <section className="dv-section">
-              <h3 className="dv-section__title">Window / Level · 2D views</h3>
+              <h3 className="dv-section__title">Window / Level · {wlTarget === 'all' ? 'all 2D views' : `${target.label} view`}</h3>
+              <label className="dv-field">
+                <span>Plane</span>
+                <select value={wlTarget} disabled={!ready} onChange={(event) => setWlTarget(event.target.value)}>
+                  {WL_TARGETS.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
+                </select>
+              </label>
               <label className="dv-field">
                 <span>Preset</span>
                 <select value={activePreset} disabled={!ready || !win} onChange={(event) => applyPreset(event.target.value)}>
@@ -595,11 +726,23 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
                   </label>
                 </>
               )}
+              <p className="dv-note">
+                {wlTarget === 'all'
+                  ? `These controls set all three 2D views to the same window / level.${mixedWin
+                    ? ' The views differ now; the axial values are shown.' : ''}`
+                  : `These controls change the ${target.label.toLowerCase()} view only.`}
+                {' '}Dragging with the mouse always changes only the view you drag in.
+              </p>
               <label className="dv-check">
                 <input type="checkbox" checked={invert} disabled={!ready} onChange={toggleInvert} />
-                Invert
+                Invert (all 2D views)
               </label>
             </section>
+
+            <AnnotationPanel study={study} series={series} getElement={() => elements.current[annotView]}
+              slices={panelSlices} keyImage={keyImage} ready={ready} disabled={filterOn} active={active}
+              tool={annotating ? mode : null} onChooseTool={(key) => setMode(key || 'crosshairs')}
+              onGoTo={goToAnnotation} onRender={render} />
 
             <section className="dv-section">
               <h3 className="dv-section__title">Enhancement · axial view</h3>
@@ -620,8 +763,8 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
                   <button type="button" className="dv-btn" disabled={!filterOn}
                     onClick={() => setEnhance(NO_FILTER)}>Show original axial</button>
                   <p className="dv-note">
-                    The server renders the stored slice under the axial crosshair with this filter and the current window,
-                    level and invert. Zoom, pan and crosshair lines are not drawn on the enhanced image.
+                    {/* The server renders the stored slice under the axial crosshair with this filter and the current window,
+                    level and invert. Zoom, pan and crosshair lines are not drawn on the enhanced image. */}
                   </p>
                 </>
               ) : (
@@ -633,6 +776,11 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
               )}
             </section>
 
+            {ai && (
+              <AiSegmentationSection ai={aiShown} visible={aiVisible} onToggle={onToggleAi}
+                note="Shown on the axial, sagittal and coronal views." />
+            )}
+
             <section className="dv-section">
               <h3 className="dv-section__title">Volume</h3>
               <p className="dv-note">
@@ -642,14 +790,14 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
               </p>
               <p className="dv-note">All four views show this series only.</p>
             </section>
-            <section className="dv-section dv-section--help">
+            {/* <section className="dv-section dv-section--help">
               <h3 className="dv-section__title">Mouse &amp; keys</h3>
               <p className="dv-note">
                 2D: left drag {MODE_LABELS[mode]}{mode === 'crosshairs' ? ' (drag the lines)' : ''} · wheel: slices ·
-                middle: pan · right: zoom. 3D: drag rotate · right zoom · middle pan. Double-click a panel title to
+                middle: pan · right: zoom. Window/Level changes only the view you drag in. 3D: drag rotate · right zoom · middle pan. Double-click a panel title to
                 maximize it; drag the dividers to resize.
               </p>
-            </section>
+            </section> */}
           </aside>
         )}
       </div>

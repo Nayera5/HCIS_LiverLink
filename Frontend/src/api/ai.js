@@ -60,6 +60,17 @@ export async function downloadSegmentation(id) {
   return response.blob()
 }
 
+/** The segmentation as label images per CT slice, for the viewer overlay:
+ *  { rows, columns, segments: [{ value, label }], slices: [{ instance_id, data }] } (data: base64 of zlib bytes). */
+export function getLabelmap(id) {
+  return authRequest(`/ai/analyses/${id}/labelmap/`)
+}
+
+/** A DICOM SEG file stored in a study (e.g. the expert segmentation of a dataset), same format as getLabelmap. */
+export function getSegFileLabelmap(instanceId) {
+  return authRequest(`/ai/seg-files/${instanceId}/labelmap/`)
+}
+
 /** The study's report, or null when none is written yet. */
 export function getReport(studyId) {
   return authRequest(`/ai/studies/${studyId}/report/`)
