@@ -489,12 +489,12 @@ export default function DicomStackViewport({ series, study = null, toolbarStart 
           )}
 
           <section className="dv-section dv-section--help">
-            <h3 className="dv-section__title">Mouse &amp; keys</h3>
-            <p className="dv-note">
+            {/* <h3 className="dv-section__title">Mouse &amp; keys</h3> */}
+            {/* <p className="dv-note">
               {filterOn
                 ? 'Wheel / ↑ ↓: slice · Left drag: window/level (the preview is re-rendered)'
                 : `Wheel / ↑ ↓: slice · Left drag: ${MODE_LABELS[mode]} · Middle drag: pan · Right drag: zoom · Home / End: first / last`}
-            </p>
+            </p> */}
           </section>
         </aside>
       </div>
