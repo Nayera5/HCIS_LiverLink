@@ -16,6 +16,10 @@ Radiology API (module 7), mounted at /api/radiology/. Capabilities (apps/account
     orders/{id}/remind/
     my-orders/ , my-orders/{id}/slots|booking|booking/cancel/     the same for the patient's own orders
     slots/ , slots/{id}/           scan slots (a booked slot cannot be withdrawn or deleted)
+    dicom-studies/{id}/annotations/          viewer annotations of a study: list, save (clinical staff)
+    dicom-annotations/{id}/                  open, change or delete one (changes: author only)
+    dicom-annotations/{id}/snapshot/         the annotated key image (PNG)
+    dicom-annotations/{id}/add-to-record/    file the annotated image in the patient's record (EMR document)
 
 Orders are never edited or deleted: a wrong order is cancelled. Every write is audited (see services.py).
 """
@@ -24,14 +28,15 @@ from django.db.models import Exists, OuterRef, Prefetch, ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.conf import settings
+from django.core.files.base import ContentFile
 from django.http import FileResponse, HttpResponse
-from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 
 from apps.accounts.audit import audit
 from apps.accounts.models import AuditLog, Staff
@@ -44,13 +49,15 @@ from apps.scheduling.models import Appointment
 from . import series as dicom_series
 from . import services
 from .models import IMAGING_ROOM_NAMES, ImagingOrder, ImagingSlot
-from .models import DicomInstance, DicomStudy
+from .models import DicomAnnotation, DicomInstance, DicomStudy
+from apps.emr.models import Document
 from apps.registry.models import Patient
+from . import annotations as annotation_rules
 from .dicom import (
     DicomValidationError, PatientIdMismatch, orthanc_upload, parse_dicom, preview_png, relink_to_patient,
 )
 from .serializers import (
-    AvailableSlotSerializer, ImagingOrderCreateSerializer, ImagingOrderSerializer, ImagingOrderStatusSerializer,
+    AvailableSlotSerializer, DicomAnnotationSerializer, ImagingOrderCreateSerializer, ImagingOrderSerializer, ImagingOrderStatusSerializer,
     ImagingSlotSerializer, MyImagingOrderSerializer, ReasonSerializer, SlotBatchSerializer, SlotChoiceSerializer,
 )
 
@@ -1003,3 +1010,151 @@ class DicomDownloadView(APIView):
         return FileResponse(instance.file, as_attachment=True,
                             filename=f"dicom-instance-{instance.instance_id}.dcm",
                             content_type="application/dicom")
+
+
+# ---------------------------------------------------------------- viewer annotations
+# Clinical staff who may open a study's images may annotate them (portal users only view images).
+ANNOTATION_CAPABILITIES = ("imaging.view", "imaging.manage")
+ANNOTATION_ENTITY = "radiology.dicomannotation"
+
+
+def annotations():
+    return DicomAnnotation.objects.select_related("study__patient", "instance", "created_by", "document")
+
+
+def annotation_for_request(request, pk, *, edit=False):
+    """The annotation, if the caller may open its study's images; `edit`: its author only."""
+    annotation = get_object_or_404(annotations(), pk=pk)
+    dicom_study_for_request(request, annotation.study_id)
+    if edit and annotation.created_by_id != request.user.pk:
+        raise PermissionDenied("Only the author can change or delete this annotation.")
+    return annotation
+
+
+def annotation_data(request, annotation):
+    return DicomAnnotationSerializer(annotation, context={"request": request, "study": annotation.study}).data
+
+
+def file_in_record(request, annotation):
+    """Add the annotated image (key image + caption) to the patient's record as an EMR document."""
+    patient = annotation.study.patient
+    if patient is None:
+        raise ValidationError({"detail": "This study is not linked to a patient: link it before adding to a record."})
+    if not annotation.snapshot:
+        raise ValidationError({"detail": "This annotation has no annotated image to add."})
+    if annotation.created_by_id != request.user.pk and not has_capability(request.user, "emr.write"):
+        raise PermissionDenied("Only the author or the treating doctor can add this annotation to the record.")
+    try:
+        png = annotation_rules.record_image(annotation)
+    except (OSError, ValueError) as exc:
+        raise ValidationError({"detail": "The annotated image could not be prepared."}) from exc
+    title = annotation_rules.short(f"Annotated image: {annotation.title}", 255)
+    document = Document.objects.create(
+        patient=patient, uploaded_by=request.user, document_type=Document.DocumentType.ANNOTATED_IMAGE,
+        title=title, file_path=ContentFile(png, name=f"annotated_image_{annotation.pk}.png"),
+    )
+    annotation.document = document
+    annotation.save(update_fields=["document"])  # updated_at unchanged: the record copy is current
+    audit(request, A.CREATE, "emr.document", entity_id=document.pk, patient=patient)
+    return document
+
+
+class DicomAnnotationListView(APIView):
+    """
+    GET  /api/radiology/dicom-studies/<study_id>/annotations/[?series=<SeriesInstanceUID>]
+    POST the same (multipart): title, note, instance, series_instance_uid, annotations (JSON), measurements (JSON),
+         snapshot (PNG of the annotated slice), add_to_record (also file it in the patient's record).
+    """
+
+    permission_classes = [IsAuthenticated, HasCapability(*ANNOTATION_CAPABILITIES)]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get(self, request, study_id):
+        study = dicom_study_for_request(request, study_id)
+        rows = annotations().filter(study=study)
+        series = request.query_params.get("series")
+        if series:
+            rows = rows.filter(series_instance_uid=series)
+        context = {"request": request, "study": study}
+        return Response(DicomAnnotationSerializer(rows, many=True, context=context).data)
+
+    def post(self, request, study_id):
+        study = dicom_study_for_request(request, study_id)
+        serializer = DicomAnnotationSerializer(data=request.data, context={"request": request, "study": study})
+        serializer.is_valid(raise_exception=True)
+        add_to_record = serializer.validated_data.pop("add_to_record", False)
+        with transaction.atomic():
+            annotation = serializer.save(study=study, created_by=request.user)
+            audit(request, A.CREATE, ANNOTATION_ENTITY, entity_id=annotation.pk, patient=study.patient)
+            if add_to_record:
+                file_in_record(request, annotation)
+        return Response(annotation_data(request, annotations().get(pk=annotation.pk)), status=status.HTTP_201_CREATED)
+
+
+class DicomAnnotationDetailView(APIView):
+    """GET / PATCH / DELETE /api/radiology/dicom-annotations/<pk>/ (changes: the author only).
+
+    A copy already filed in the patient's record is never changed or removed here: it stays in the record."""
+
+    permission_classes = [IsAuthenticated, HasCapability(*ANNOTATION_CAPABILITIES)]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get(self, request, pk):
+        return Response(annotation_data(request, annotation_for_request(request, pk)))
+
+    def patch(self, request, pk):
+        annotation = annotation_for_request(request, pk, edit=True)
+        old_snapshot = annotation.snapshot.name if annotation.snapshot else ""
+        serializer = DicomAnnotationSerializer(annotation, data=request.data, partial=True,
+                                               context={"request": request, "study": annotation.study})
+        serializer.is_valid(raise_exception=True)
+        add_to_record = serializer.validated_data.pop("add_to_record", False)
+        with transaction.atomic():
+            annotation = serializer.save()
+            audit(request, A.UPDATE, ANNOTATION_ENTITY, entity_id=annotation.pk, patient=annotation.study.patient)
+            if add_to_record:
+                file_in_record(request, annotation)
+            new_snapshot = annotation.snapshot.name if annotation.snapshot else ""
+            if old_snapshot and old_snapshot != new_snapshot:
+                storage = annotation.snapshot.storage
+                transaction.on_commit(lambda: storage.delete(old_snapshot))
+        return Response(annotation_data(request, annotations().get(pk=annotation.pk)))
+
+    def delete(self, request, pk):
+        annotation = annotation_for_request(request, pk, edit=True)
+        patient = annotation.study.patient
+        snapshot = annotation.snapshot.name if annotation.snapshot else ""
+        storage = annotation.snapshot.storage
+        with transaction.atomic():
+            annotation.delete()
+            audit(request, A.DELETE, ANNOTATION_ENTITY, entity_id=pk, patient=patient)
+            if snapshot:
+                transaction.on_commit(lambda: storage.delete(snapshot))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class DicomAnnotationSnapshotView(APIView):
+    """GET /api/radiology/dicom-annotations/<pk>/snapshot/ -> the annotated key image (PNG)."""
+
+    permission_classes = [IsAuthenticated, HasCapability(*ANNOTATION_CAPABILITIES)]
+
+    def get(self, request, pk):
+        annotation = annotation_for_request(request, pk)
+        if not annotation.snapshot or not annotation.snapshot.storage.exists(annotation.snapshot.name):
+            raise NotFound("This annotation has no annotated image.")
+        return FileResponse(annotation.snapshot.open("rb"), content_type="image/png",
+                            filename=f"annotation-{annotation.pk}.png")
+
+
+class DicomAnnotationRecordView(APIView):
+    """POST /api/radiology/dicom-annotations/<pk>/add-to-record/: file the annotated image (with its caption:
+    patient, series, measurements, note) in the patient's record. Filing again after a change adds a new
+    document; earlier copies stay in the record."""
+
+    permission_classes = [IsAuthenticated, HasCapability(*ANNOTATION_CAPABILITIES)]
+
+    def post(self, request, pk):
+        annotation = annotation_for_request(request, pk)
+        with transaction.atomic():
+            file_in_record(request, annotation)
+        return Response(annotation_data(request, annotations().get(pk=annotation.pk)), status=status.HTTP_201_CREATED)

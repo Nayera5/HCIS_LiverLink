@@ -244,11 +244,13 @@ function SeriesView({ series, study, toolbarStart }) {
         </ul>
       )}
       <div className={`dv-modeview${current === 'stack' ? '' : ' is-hidden'}`}>
-        <DicomStackViewport series={series} study={study} toolbarStart={current === 'stack' ? toolbarStart : null} />
+        <DicomStackViewport series={series} study={study} toolbarStart={current === 'stack' ? toolbarStart : null}
+          active={current === 'stack'} />
       </div>
       {volume.available && workstationOpened && (
         <div className={`dv-modeview${current === 'stack' ? ' is-hidden' : ''}`}>
-          <DicomWorkstation series={series} show3d={current === 'vr'} toolbarStart={current === 'stack' ? null : toolbarStart} />
+          <DicomWorkstation series={series} study={study} show3d={current === 'vr'} active={current !== 'stack'}
+            toolbarStart={current === 'stack' ? null : toolbarStart} />
         </div>
       )}
     </>

@@ -1,6 +1,7 @@
 """Imaging order, scan slot and booking API tests (module 7, stage 1)."""
 import datetime
 import io
+import json
 import tempfile
 import zipfile
 from unittest import mock
@@ -15,7 +16,7 @@ from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from apps.accounts.models import AuditLog
 from apps.billing.models import InvoiceItem, Service
-from apps.emr.models import Encounter
+from apps.emr.models import Document, Encounter
 from apps.notifications.models import Notification
 from apps.notifications.tasks import send_appointment_reminders
 from apps.registry.test_api import PatientAPITestBase
@@ -1011,3 +1012,87 @@ class DicomEnhancementApiTests(DicomUploadTests):
             base = self.upload()
             for query in ("?wc=40", "?wc=abc&ww=10", "?wc=40&ww=0", "?filter=magic", "?strength=2"):
                 self.assertEqual(self.client.get(f"{base}/preview/{query}").status_code, 400, query)
+
+
+class DicomAnnotationApiTests(RadiologyTestBase):
+    """Viewer annotations: notes, measurements, the annotated key image and filing it in the patient's record."""
+
+    # Upload helpers only (inheriting those classes would run their tests again).
+    acquire_order = DicomUploadTests.acquire_order
+    synthetic_dicom = DicomUploadTests.synthetic_dicom
+    upload = DicomEnhancementApiTests.upload
+
+    def png(self, size=(64, 48)):
+        from PIL import Image
+
+        output = io.BytesIO()
+        Image.new("RGB", size, "black").save(output, format="PNG")
+        return SimpleUploadedFile("annotation.png", output.getvalue(), content_type="image/png")
+
+    def save_annotation(self, **over):
+        instance_id = int(self.upload().rstrip("/").split("/")[-1])
+        self.instance = DicomInstance.objects.get(pk=instance_id)
+        self.study_url = f"/api/radiology/dicom-studies/{self.instance.study_id}/annotations/"
+        data = {
+            "title": "Segment VII lesion", "note": "Arterial enhancement, washout.", "instance": instance_id,
+            "annotations": json.dumps([{"metadata": {"toolName": "Length", "instance_id": instance_id},
+                                        "data": {"handles": {"points": [[0, 0, 0], [10, 0, 0]]}}}]),
+            "measurements": json.dumps([{"tool": "Length", "label": "Length", "text": "23.4 mm"}]),
+            "snapshot": self.png(),
+        }
+        data.update(over)
+        self.as_(self.rad)
+        return self.client.post(self.study_url, data, format="multipart")
+
+    def test_save_with_record_creates_an_emr_document(self):
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp(), ORTHANC_URL=""):
+            saved = self.ok(self.save_annotation(add_to_record="true"), 201)
+            self.assertEqual(saved["series_instance_uid"], self.instance.series_instance_uid)
+            self.assertEqual(saved["measurements"][0]["text"], "23.4 mm")
+            self.assertTrue(saved["has_snapshot"] and saved["can_edit"])
+            document = Document.objects.get(pk=saved["document"])
+            self.assertEqual((document.patient, document.document_type, document.is_released),
+                             (self.own, Document.DocumentType.ANNOTATED_IMAGE, False))
+            self.assertTrue(document.file_path.name.endswith(".png"))
+            self.assertTrue(AuditLog.objects.filter(entity_type="emr.document", entity_id=document.pk).exists())
+
+            listed = self.ok(self.client.get(self.study_url, {"series": self.instance.series_instance_uid}))
+            self.assertEqual([row["annotation_id"] for row in listed], [saved["annotation_id"]])
+            image = self.client.get(f"/api/radiology/dicom-annotations/{saved['annotation_id']}/snapshot/")
+            self.assertEqual((image.status_code, image["Content-Type"]), (200, "image/png"))
+
+    def test_only_the_author_edits_and_refiling_adds_a_new_version(self):
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp(), ORTHANC_URL=""):
+            saved = self.ok(self.save_annotation(), 201)
+            url = f"/api/radiology/dicom-annotations/{saved['annotation_id']}/"
+            self.assertIsNone(saved["document"])
+
+            self.as_(self.hep)  # can read, cannot change, may file it (treating doctor)
+            self.assertFalse(self.ok(self.client.get(url))["can_edit"])
+            self.assertEqual(self.client.patch(url, {"note": "x"}, format="json").status_code, 403)
+            self.assertEqual(self.client.delete(url).status_code, 403)
+            first = self.ok(self.client.post(f"{url}add-to-record/"), 201)["document"]
+
+            self.as_(self.rad)
+            changed = self.ok(self.client.patch(url, {"note": "Revised: 2.5 cm."}, format="json"))
+            self.assertTrue(changed["record_outdated"])
+            second = self.ok(self.client.post(f"{url}add-to-record/"), 201)
+            self.assertNotEqual(second["document"], first)
+            self.assertFalse(second["record_outdated"])
+            self.assertTrue(Document.objects.filter(pk=first).exists())  # the earlier copy stays in the record
+
+            self.assertEqual(self.client.delete(url).status_code, 204)
+            self.assertTrue(Document.objects.filter(pk=second["document"]).exists())
+
+    def test_invalid_input_and_portal_users_are_refused(self):
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp(), ORTHANC_URL=""):
+            bad_png = SimpleUploadedFile("a.png", b"not a png", content_type="image/png")
+            self.assertEqual(self.save_annotation(snapshot=bad_png).status_code, 400)
+            self.assertEqual(self.save_annotation(title="  ").status_code, 400)
+            self.assertEqual(self.save_annotation(annotations="{not json").status_code, 400)
+            other_study = DicomStudy.objects.create(patient=self.own, uploaded_by=self.rad)
+            other = DicomInstance.objects.create(study=other_study, file="dicom/x.dcm")
+            self.assertEqual(self.save_annotation(instance=other.pk).status_code, 400)
+
+            self.as_(self.pat_user)  # the patient may view their images, not the staff annotations
+            self.assertEqual(self.client.get(self.study_url).status_code, 403)

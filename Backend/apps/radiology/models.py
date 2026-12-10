@@ -200,3 +200,52 @@ class DicomInstance(models.Model):
 
     def __str__(self):
         return f"DICOM instance {self.sop_instance_uid or self.pk}"
+
+
+def annotation_snapshot_path(instance, filename):
+    patient_id = getattr(instance.study, "patient_id", None)
+    owner = f"patient_{patient_id}" if patient_id else "unassigned"
+    return f"dicom_annotations/{owner}/{timezone.now():%Y/%m}/{filename}"
+
+
+class DicomAnnotation(models.Model):
+    """
+    A saved set of viewer annotations on one series: the drawings and measurements (Cornerstone annotation
+    geometry, restored in the viewer), a clinical note and the annotated key image (PNG, as the viewer showed it).
+    `document`: the copy filed in the patient's record (an EMR document), once someone adds it there.
+    """
+
+    annotation_id = models.AutoField(primary_key=True)
+    study = models.ForeignKey(DicomStudy, on_delete=models.CASCADE, related_name="annotations", db_column="study_id")
+    # The key image: the slice shown when the annotation was saved.
+    instance = models.ForeignKey(
+        DicomInstance, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="annotations", db_column="instance_id",
+    )
+    series_instance_uid = models.CharField(max_length=64, blank=True)
+    title = models.CharField(max_length=255)
+    note = models.TextField(blank=True)
+    annotations = models.JSONField(default=list, blank=True,
+                                   help_text="Annotation geometry per slice, as saved by the viewer.")
+    measurements = models.JSONField(default=list, blank=True,
+                                    help_text="Readable measurements when saved: [{tool, label, text}].")
+    snapshot = models.FileField(upload_to=annotation_snapshot_path, max_length=500, blank=True)
+    document = models.ForeignKey(
+        "emr.Document", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="dicom_annotations", db_column="document_id",
+        help_text="The annotated image filed in the patient's record.",
+    )
+    created_by = models.ForeignKey(
+        "accounts.User", on_delete=models.PROTECT,
+        related_name="dicom_annotations", db_column="created_by",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "radiology_dicom_annotation"
+        ordering = ["-created_at", "-annotation_id"]
+        indexes = [models.Index(fields=["study", "-created_at"], name="radiology_dannot_study_idx")]
+
+    def __str__(self):
+        return self.title

@@ -11,21 +11,25 @@
 // all three; zoom and pan act on the view under the mouse; Reset restores all. 3D view: volume rendering of the same
 // volume with CT presets; its own tools (rotate, zoom, pan). Enhancement filters (SimpleITK, server-side) work on stored
 // 2D slices, so they are offered for the axial view when the series was acquired axially (it then shows stored slices).
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+// Annotations and measurements: the same tools and panel as the stack viewer, on the three 2D views; drawings keep
+// their plane, and the annotated image is taken from the 2D view last worked in.
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   Enums as CoreEnums, RenderingEngine, cache, eventTarget, setVolumesForViewports, utilities as csUtilities, volumeLoader,
 } from '@cornerstonejs/core'
 import {
   CrosshairsTool, Enums as ToolEnums, PanTool, StackScrollTool, ToolGroupManager, TrackballRotateTool, WindowLevelTool,
-  ZoomTool,
+  ZoomTool, annotation as csAnnotation,
 } from '@cornerstonejs/tools'
 import { fetchDicomInfo, fetchDicomPreview } from '../../api/imaging'
 import { imageIdFor, initCornerstone } from '../../viewer/cornerstone'
 import { InvertIcon, PanIcon, ResetIcon, WindowLevelIcon, ZoomIcon, ZoomInIcon, ZoomOutIcon } from '../../viewer/icons'
+import { ANNOTATION_TOOLS, annotationToolName, deleteAnnotations, navigateToAnnotation } from '../../viewer/annotations'
 import {
-  clampSplit, instanceAtVolumeIndex, isAxialAcquisition, seriesLabel, voiFromWindow, volumeIdFor, volumeInstances,
-  windowFromVoi,
+  clampSplit, displayInstances, instanceAtVolumeIndex, isAxialAcquisition, seriesLabel, voiFromWindow, volumeIdFor,
+  volumeInstances, windowFromVoi,
 } from '../../viewer/stack'
+import AnnotationPanel from './AnnotationPanel'
 
 // One subtle light grey for every crosshair line and panel label: visible on black, not glaring.
 const VIEW_COLOR = 'rgb(196, 202, 212)'
@@ -43,6 +47,7 @@ const TOOLS = {
   crosshairs: CrosshairsTool.toolName, wl: WindowLevelTool.toolName, pan: PanTool.toolName, zoom: ZoomTool.toolName,
 }
 const MODE_LABELS = { crosshairs: 'Crosshairs', wl: 'Window/Level', pan: 'Pan', zoom: 'Zoom' }
+const ANNOTATION_NAMES = ANNOTATION_TOOLS.map((t) => t.tool.toolName)
 const PRESET_LABELS = { liver: 'Liver', vessels: 'Vessels (CTA)', abdomen: 'Abdomen', lung: 'Lung', bone: 'Bone' }
 const NO_FILTER = { filter: 'none', strength: 0.5 }
 // Image panel Window/Level target: one 2D view, or all three together (panel controls only, never the mouse).
@@ -68,12 +73,16 @@ function MaximizeIcon({ restore, ...props }) {
 }
 const MODE_ICONS = { crosshairs: CrosshairsIcon, wl: WindowLevelIcon, pan: PanIcon, zoom: ZoomIcon }
 
-/** 2D views: left button gets `mode`; middle is always Pan, right always Zoom (unless already on the left). */
+/**
+ * 2D views: left button gets `mode` (a viewing tool or an annotation tool's key); middle is always Pan, right always
+ * Zoom (unless already on the left). Annotation tools not on the left stay passive: drawings show and stay editable.
+ */
 function applyMode(toolGroup, mode) {
   const { Primary, Secondary, Auxiliary } = ToolEnums.MouseBindings
-  Object.values(TOOLS).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
+  Object.values(TOOLS).concat(ANNOTATION_NAMES).forEach((name) => toolGroup.setToolPassive(name, { removeAllBindings: true }))
   const bindings = { [TOOLS.crosshairs]: [], [TOOLS.wl]: [], [TOOLS.pan]: [{ mouseButton: Auxiliary }], [TOOLS.zoom]: [{ mouseButton: Secondary }] }
-  bindings[TOOLS[mode]].push({ mouseButton: Primary })
+  const primary = TOOLS[mode] || annotationToolName(mode) || TOOLS.crosshairs
+  bindings[primary] = [...(bindings[primary] || []), { mouseButton: Primary }]
   Object.entries(bindings).forEach(([name, list]) => list.length && toolGroup.setToolActive(name, { bindings: list }))
 }
 
@@ -81,7 +90,8 @@ function applyMode(toolGroup, mode) {
  * `show3d`: Volume Rendering mode (axial, sagittal, coronal + 3D); false = MPR mode (the three 2D views only).
  * The component stays mounted when the mode changes, so the volume is built once per series.
  */
-export default function DicomWorkstation({ series, show3d = true, toolbarStart = null }) {
+// `active`: the workstation is on screen (false while the stack viewer is shown instead).
+export default function DicomWorkstation({ series, study = null, show3d = true, active = true, toolbarStart = null }) {
   const uid = useId().replace(/:/g, '')
   const engineId = `liverlink-ws-${uid}`
   const toolGroupId = `liverlink-ws-2d-${uid}`
@@ -113,8 +123,14 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   const [enhance, setEnhance] = useState(NO_FILTER)
   const [filtered, setFiltered] = useState({ key: '', url: '' })
   const [filtering, setFiltering] = useState(false)
+  // The 2D view last worked in: its image is saved with an annotation.
+  const [annotView, setAnnotView] = useState('axial')
 
   const ready = phase.state === 'ready'
+  // Slices for the annotation panel: the same image ids and labels as the stack viewer.
+  const panelSlices = useMemo(() => displayInstances(series).map((item, k) => ({
+    imageId: imageIdFor(item.file_url), instanceId: item.instance_id, label: `slice ${k + 1}`,
+  })), [series])
   const views2d = () => VIEWS.map((v) => engineRef.current?.getViewport(viewportId(v.key))).filter(Boolean)
 
   const syncWindow = useCallback(() => {
@@ -130,7 +146,17 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
     const next = {}
     VIEWS.forEach((v) => {
       const viewport = engineRef.current?.getViewport(viewportId(v.key))
-      if (viewport?.getNumberOfSlices) next[v.key] = { index: viewport.getSliceIndex(), count: viewport.getNumberOfSlices() }
+      if (!viewport?.getNumberOfSlices) return
+      next[v.key] = { index: viewport.getSliceIndex(), count: viewport.getNumberOfSlices(), instanceId: null }
+      // The stored slice it shows, when the view is in the plane the series was acquired in.
+      const normal = viewport.getCamera?.()?.viewPlaneNormal
+      const acquired = series.slice_normal
+      const imageIdsOfVolume = cache.getVolume(volumeId)?.imageIds
+      if (normal && acquired && imageIdsOfVolume && viewport.getCurrentImageIdIndex
+        && Math.abs(normal[0] * acquired[0] + normal[1] * acquired[1] + normal[2] * acquired[2]) > 0.99) {
+        next[v.key].instanceId = instanceAtVolumeIndex(series, imageIdsOfVolume, viewport.getCurrentImageIdIndex(volumeId),
+          (item) => imageIdFor(item.file_url))?.instance_id ?? null
+      }
     })
     setSlices(next)
     // The stored slice shown in the axial view (for the server-side enhancement of that slice).
@@ -161,7 +187,7 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
         engineRef.current = engine
 
         const toolGroup = ToolGroupManager.createToolGroup(toolGroupId)
-        ;[TOOLS.wl, TOOLS.pan, TOOLS.zoom, StackScrollTool.toolName].forEach((name) => toolGroup.addTool(name))
+        ;[TOOLS.wl, TOOLS.pan, TOOLS.zoom, StackScrollTool.toolName, ...ANNOTATION_NAMES].forEach((name) => toolGroup.addTool(name))
         toolGroup.addTool(TOOLS.crosshairs, {
           getReferenceLineColor: (id) => colorOf[id] || VIEW_COLOR,
           getReferenceLineControllable: () => true,
@@ -429,6 +455,21 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
   }
   const toggleMaximize = (key) => setMaximized((current) => (current === key ? null : key))
 
+  // --- Annotations: Delete removes the selected drawing; the panel jumps to a drawing's view and slice.
+  const onViewKeyDown = (event) => {
+    if (event.key !== 'Delete' && event.key !== 'Backspace') return
+    const selected = csAnnotation.selection.getAnnotationsSelected?.() || []
+    if (!selected.length) return
+    deleteAnnotations(selected, event.currentTarget) // undoable
+    render()
+    event.preventDefault()
+  }
+  const goToAnnotation = (item) => {
+    if (!ready) return
+    navigateToAnnotation(item, views2d())
+    syncSlices()
+  }
+
   // Splitters: drag the vertical / horizontal divider to resize the columns / rows.
   const dragSplit = (axis) => (event) => {
     const grid = gridRef.current
@@ -463,6 +504,14 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
     Object.entries(info.presets || {}).find(([, w]) =>
       Math.round(w.center) === Math.round(win.center) && Math.round(w.width) === Math.round(win.width))?.[0] || 'custom'
   ) : 'custom'
+  const annotating = Boolean(annotationToolName(mode))
+  const annotLabel = VIEWS.find((v) => v.key === annotView)?.label || 'Axial'
+  const annotSlice = slices[annotView]
+  const annotInstance = annotSlice?.instanceId ? panelSlices.find((s) => s.instanceId === annotSlice.instanceId) : null
+  const keyImage = annotInstance || {
+    imageId: null, instanceId: null,
+    label: `${annotLabel} view${annotSlice ? ` · slice ${annotSlice.index + 1}` : ''}`,
+  }
   const loadingVolume = progress.total > 0 && progress.done < progress.total
   const volume = series.volume || {}
   // The 3D panel exists only in Volume Rendering mode: a maximized 3D view is ignored in MPR mode.
@@ -502,6 +551,12 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
             onClick={resetAll}><ResetIcon /><span>Reset all</span></button>
         </div>
         <div className="dv-toolbar__status" aria-live="polite">
+          {annotating && (
+            <>
+              <span className="dv-chip dv-chip--accent">Annotating · {ANNOTATION_TOOLS.find((t) => t.key === mode)?.label}</span>
+              <button type="button" className="dv-link" onClick={() => setMode('crosshairs')}>Stop</button>
+            </>
+          )}
           {win && <span className="dv-chip" title="Window/Level target of the Image panel">
             {target.label} · {mixedWin ? 'different per view' : `W ${Math.round(win.width)} / L ${Math.round(win.center)}`}</span>}
           {loadingVolume
@@ -523,8 +578,8 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
             const w = wins[v.key]
             const isTarget = target.views.includes(v.key) // outlined: the Image panel's Window/Level target
             return (
-              <section key={v.key} className={`dv-pane dv-pane--${v.area}${isMax ? ' is-max' : ''}${isTarget ? ' is-active' : ''}`}
-                style={{ '--pane-color': v.color }} aria-label={`${v.label} view`}>
+              <section key={v.key} className={`dv-pane dv-pane--${v.area}${isMax ? ' is-max' : ''}${isTarget ? ' is-active' : ''}${annotView === v.key ? ' is-annot' : ''}`}
+                style={{ '--pane-color': v.color }} aria-label={`${v.label} view`} onPointerDownCapture={() => setAnnotView(v.key)}>
                 <header className="dv-pane__head" onDoubleClick={() => toggleMaximize(v.key)}>
                   <span className="dv-pane__title">{v.label}</span>
                   {s && <span className="dv-pane__meta">{s.index + 1} / {s.count}</span>}
@@ -540,8 +595,8 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
                   </button>
                 </header>
                 <div className="dv-pane__body">
-                  <div ref={(node) => { elements.current[v.key] = node }} className="dv-element"
-                    onContextMenu={(event) => event.preventDefault()} />
+                  <div ref={(node) => { elements.current[v.key] = node }} className="dv-element" tabIndex={0}
+                    onKeyDown={onViewKeyDown} onContextMenu={(event) => event.preventDefault()} />
                   {showEnhanced && filteredUrl && <img className="dv-filtered" src={filteredUrl} alt="Enhanced axial slice" />}
                   {s && s.count > 1 && (
                     <input type="range" className="dv-pane__slider" min="0" max={s.count - 1} step="1" value={s.index}
@@ -644,6 +699,11 @@ export default function DicomWorkstation({ series, show3d = true, toolbarStart =
                 Invert (all 2D views)
               </label>
             </section>
+
+            <AnnotationPanel study={study} series={series} getElement={() => elements.current[annotView]}
+              slices={panelSlices} keyImage={keyImage} ready={ready} disabled={filterOn} active={active}
+              tool={annotating ? mode : null} onChooseTool={(key) => setMode(key || 'crosshairs')}
+              onGoTo={goToAnnotation} onRender={render} />
 
             <section className="dv-section">
               <h3 className="dv-section__title">Enhancement · axial view</h3>

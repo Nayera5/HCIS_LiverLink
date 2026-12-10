@@ -8,6 +8,7 @@ import { init as dicomImageLoaderInit } from '@cornerstonejs/dicom-image-loader'
 import {
   CrosshairsTool, PanTool, StackScrollTool, TrackballRotateTool, WindowLevelTool, ZoomTool, addTool, init as toolsInit,
 } from '@cornerstonejs/tools'
+import { ANNOTATION_TOOL_CLASSES } from './annotations'
 import { getFreshAccessToken } from '../api/http'
 import { backendUrl } from '../api/imaging'
 
@@ -23,7 +24,8 @@ export function initCornerstone() {
         beforeSend: async () => ({ Authorization: `Bearer ${await getFreshAccessToken()}` }),
       })
       await toolsInit()
-      ;[StackScrollTool, PanTool, ZoomTool, WindowLevelTool, CrosshairsTool, TrackballRotateTool].forEach((tool) => addTool(tool))
+      ;[StackScrollTool, PanTool, ZoomTool, WindowLevelTool, CrosshairsTool, TrackballRotateTool, ...ANNOTATION_TOOL_CLASSES]
+        .forEach((tool) => addTool(tool))
     })().catch((error) => {
       ready = null // let a later mount try again
       throw error

@@ -143,6 +143,49 @@ export async function fetchDicomPreview(instanceId, enhance = {}) {
   return response.blob()
 }
 
+// --- Viewer annotations (notes, measurements, annotated key images) ------------------------
+/** Saved annotation sets of a study, newest first; seriesUid: only that series'. */
+export function listDicomAnnotations(studyId, seriesUid = '') {
+  return authRequest(`/radiology/dicom-studies/${studyId}/annotations/${toQuery({ series: seriesUid })}`)
+}
+
+/**
+ * data: { title, note, instance, series_instance_uid, annotations: [], measurements: [], snapshot: Blob (PNG),
+ * add_to_record: bool }. add_to_record also files the annotated image in the patient's record (EMR document).
+ */
+export function saveDicomAnnotation(studyId, data) {
+  return authRequest(`/radiology/dicom-studies/${studyId}/annotations/`, { method: 'POST', body: annotationForm(data) })
+}
+
+/** Same fields as saveDicomAnnotation, all optional (author only). */
+export function updateDicomAnnotation(id, data) {
+  return authRequest(`/radiology/dicom-annotations/${id}/`, { method: 'PATCH', body: annotationForm(data) })
+}
+
+export function deleteDicomAnnotation(id) {
+  return authRequest(`/radiology/dicom-annotations/${id}/`, { method: 'DELETE' })
+}
+
+/** File the annotated image (with patient, measurements and note) in the patient's record. */
+export const addDicomAnnotationToRecord = (id) => post(`dicom-annotations/${id}/add-to-record/`)
+
+export async function fetchDicomAnnotationSnapshot(id) {
+  const response = await authFetch(`/radiology/dicom-annotations/${id}/snapshot/`)
+  if (!response.ok) throw new Error('The annotated image could not be loaded.')
+  return response.blob()
+}
+
+function annotationForm(data) {
+  const body = new FormData()
+  Object.entries(data).forEach(([key, value]) => {
+    if (value === undefined || value === null) return
+    if (key === 'snapshot') body.append(key, value, 'annotation.png')
+    else if (Array.isArray(value)) body.append(key, JSON.stringify(value))
+    else body.append(key, typeof value === 'boolean' ? String(value) : value)
+  })
+  return body
+}
+
 export async function deleteDicomInstance(instanceId) {
   return authFetch(`/radiology/dicom-instances/${instanceId}/`, { method: 'DELETE' })
 }
