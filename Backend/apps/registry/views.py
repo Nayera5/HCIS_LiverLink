@@ -26,6 +26,7 @@ from apps.accounts.audit import audit
 from apps.accounts.models import AuditLog, Staff
 from apps.accounts.permissions import HasCapability
 from apps.accounts.rbac import SCHEDULABLE_TITLES, get_staff_profile
+from apps.cdss.services import hooks as cdss_hooks
 
 from .models import Patient
 from .serializers import (
