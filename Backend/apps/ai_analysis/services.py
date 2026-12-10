@@ -178,8 +178,11 @@ def labelmap(analysis):
     """
     if not analysis.seg_file:
         raise AnalysisError('This analysis has no segmentation (not finished, or the input was not DICOM).')
-    with analysis.seg_file.open('rb') as f:
-        seg = pydicom.dcmread(f)
+    try:
+        with analysis.seg_file.open('rb') as f:
+            seg = pydicom.dcmread(f)
+    except FileNotFoundError:
+        raise AnalysisError('The segmentation file of this analysis is missing from storage: run the analysis again.') from None
     return seg_labelmap(seg, analysis.study, analysis.series_instance_uid)
 
 
@@ -190,8 +193,11 @@ def uploaded_seg_labelmap(instance):
     """
     if not instance.file:
         raise AnalysisError('The segmentation file is not available in storage.')
-    with instance.file.open('rb') as f:
-        seg = pydicom.dcmread(f)
+    try:
+        with instance.file.open('rb') as f:
+            seg = pydicom.dcmread(f)
+    except FileNotFoundError:
+        raise AnalysisError('The segmentation file is not available in storage.') from None
     if str(seg.get('Modality', '')) != 'SEG':
         raise AnalysisError('This file is not a segmentation (DICOM SEG).')
     try:
@@ -216,10 +222,15 @@ def seg_labelmap(seg, study, series_instance_uid):
     instance_of = dict(DicomInstance.objects.filter(study=study, series_instance_uid=series_instance_uid)
                        .exclude(sop_instance_uid='').values_list('sop_instance_uid', 'pk'))
 
+    # With a single segment (e.g. liver only, no lesion) the segment number may sit in the shared functional groups.
+    shared = seg.get('SharedFunctionalGroupsSequence')
+    shared = shared[0] if shared else None
+
     placed = []  # (segment number, instance id, frame)
     for frame, group in zip(frames, seg.PerFrameFunctionalGroupsSequence):
         try:
-            number = int(group.SegmentIdentificationSequence[0].ReferencedSegmentNumber)
+            identification = group.get('SegmentIdentificationSequence') or shared.SegmentIdentificationSequence
+            number = int(identification[0].ReferencedSegmentNumber)
             source = group.DerivationImageSequence[0].SourceImageSequence[0].ReferencedSOPInstanceUID
         except (AttributeError, IndexError):
             continue

@@ -610,3 +610,63 @@ class DonorVolumetryTests(AIAnalysisBase):
         runner.run_donor(self.case_donor.pk, 'test')
         self.assertTrue(ClinicalAlert.objects.filter(patient=self.other, alert_type='missing_test',
                                                      status='open', message__contains='confirmed volumetry').exists())
+
+
+def seg_dataset(sources, number=1, per_frame_segment=True):
+    """A binary-like SEG of one segment, one 2 × 2 frame per source SOP instance UID (pixels stored as 8-bit)."""
+    from pydicom.dataset import Dataset
+    from pydicom.sequence import Sequence
+    meta = FileMetaDataset()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    seg = Dataset()
+    seg.file_meta = meta
+    seg.Modality = 'SEG'
+    seg.Rows = seg.Columns = 2
+    seg.NumberOfFrames = len(sources)
+    seg.SamplesPerPixel, seg.PhotometricInterpretation = 1, 'MONOCHROME2'
+    seg.BitsAllocated = seg.BitsStored = 8
+    seg.HighBit, seg.PixelRepresentation = 7, 0
+    seg.PixelData = bytes([1, 0, 0, 1]) * len(sources)
+    segment = Dataset()
+    segment.SegmentNumber, segment.SegmentLabel = number, 'Liver'
+    seg.SegmentSequence = Sequence([segment])
+
+    def identification():
+        item = Dataset()
+        item.ReferencedSegmentNumber = number
+        return Sequence([item])
+
+    frames = []
+    for uid in sources:
+        source, derivation, group = Dataset(), Dataset(), Dataset()
+        source.ReferencedSOPInstanceUID = uid
+        derivation.SourceImageSequence = Sequence([source])
+        group.DerivationImageSequence = Sequence([derivation])
+        if per_frame_segment:
+            group.SegmentIdentificationSequence = identification()
+        frames.append(group)
+    seg.PerFrameFunctionalGroupsSequence = Sequence(frames)
+    shared = Dataset()
+    if not per_frame_segment:
+        shared.SegmentIdentificationSequence = identification()
+    seg.SharedFunctionalGroupsSequence = Sequence([shared])
+    return seg
+
+
+class SegLabelmapTests(AIAnalysisBase):
+    def test_segment_number_per_frame_or_shared(self):
+        # A liver-only SEG may name its one segment in the shared functional groups instead of in each frame.
+        instances = list(DicomInstance.objects.filter(study=self.study, series_instance_uid=SERIES).order_by('pk'))
+        sources = [i.sop_instance_uid for i in instances]
+        for per_frame in (True, False):
+            with self.subTest(per_frame_segment=per_frame):
+                result = services.seg_labelmap(seg_dataset(sources, per_frame_segment=per_frame), self.study, SERIES)
+                self.assertEqual(result['segments'], [{'value': 1, 'label': 'Liver'}])
+                self.assertEqual(sorted(s['instance_id'] for s in result['slices']), [i.pk for i in instances])
+
+    def test_missing_seg_file_is_a_clear_error(self):
+        analysis = AIAnalysis.objects.create(study=self.study, patient=self.other, series_instance_uid=SERIES,
+                                             requested_by=self.rad.staff_profile)
+        analysis.seg_file.name = 'ai/missing/seg.dcm'
+        with self.assertRaisesMessage(services.AnalysisError, 'missing from storage'):
+            services.labelmap(analysis)
