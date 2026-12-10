@@ -227,7 +227,11 @@ export default function DicomStudiesPanel({ patientId, imagingOrderId = null, on
                 <div className="dicom-study__actions">
                   <Button as={Link} size="sm" variant="outline" icon={EyeIcon}
                     to={viewerPath(study.study_id)}
-                    state={{ from: `${location.pathname}${location.search}`, label: 'Back' }}
+                    state={{
+                      from: `${location.pathname}${location.search}`,
+                      backgroundLocation: location,
+                      label: 'Back',
+                    }}
                     aria-label={`Open ${title} in the DICOM viewer`}>
                     Open viewer
                   </Button>

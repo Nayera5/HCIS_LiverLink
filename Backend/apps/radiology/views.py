@@ -1000,6 +1000,11 @@ class DicomDownloadView(APIView):
     def get(self, request, instance_id):
         instance = dicom_instance_for_request(request, instance_id)
         instance.file.open("rb")
-        return FileResponse(instance.file, as_attachment=True,
-                            filename=f"dicom-instance-{instance.instance_id}.dcm",
-                            content_type="application/dicom")
+        response = FileResponse(
+            instance.file,
+            as_attachment=True,
+            filename=f"dicom-instance-{instance.instance_id}.dcm",
+            content_type="application/dicom",
+        )
+        response["Cache-Control"] = "private, no-store"
+        return response

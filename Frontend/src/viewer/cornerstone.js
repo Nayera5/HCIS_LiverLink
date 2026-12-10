@@ -3,15 +3,20 @@
 // Images are original DICOM files served by Django (GET /api/radiology/dicom-instances/<id>/download/), loaded
 // with the WADO-URI loader ("wadouri:<absolute url>"). The loader sends its own XHRs, so the JWT is added in
 // `beforeSend`, which the loader awaits: the token is refreshed first when it is about to expire.
-import { init as coreInit } from '@cornerstonejs/core'
+import { cache, init as coreInit } from '@cornerstonejs/core'
 import { init as dicomImageLoaderInit } from '@cornerstonejs/dicom-image-loader'
 import {
   CrosshairsTool, PanTool, StackScrollTool, TrackballRotateTool, WindowLevelTool, ZoomTool, addTool, init as toolsInit,
 } from '@cornerstonejs/tools'
 import { getFreshAccessToken } from '../api/http'
+import { SESSION_ENDED_EVENT } from '../auth/sessionEvents'
 import { backendUrl } from '../api/imaging'
 
 let ready = null
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(SESSION_ENDED_EVENT, () => cache.purgeCache())
+}
 
 /** Resolves when Cornerstone, the DICOM image loader and the tools are ready. Safe to call many times. */
 export function initCornerstone() {

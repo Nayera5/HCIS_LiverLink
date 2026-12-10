@@ -813,6 +813,7 @@ class DicomUploadTests(RadiologyTestBase):
             download = self.client.get(f"/api/radiology/dicom-instances/{instance_id}/download/")
             self.assertEqual(download.status_code, 200)
             self.assertEqual(download["Content-Type"], "application/dicom")
+            self.assertIn("no-store", download["Cache-Control"])
             download.close()
             deleted = self.client.delete(f"/api/radiology/dicom-instances/{instance_id}/")
             self.assertEqual(deleted.status_code, 204)
