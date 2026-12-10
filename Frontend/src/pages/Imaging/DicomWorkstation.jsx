@@ -45,6 +45,8 @@ const PRESETS_3D = [
   ['CT-Bone', 'Bone'], ['CT-Soft-Tissue', 'Soft tissue'], ['CT-Liver-Vasculature', 'Liver vasculature'],
   ['CT-Chest-Contrast-Enhanced', 'Contrast enhanced'], ['CT-Muscle', 'Muscle'], ['CT-Lung', 'Lung'], ['CT-MIP', 'MIP'],
 ]
+// The 3D view opens with the contrast-enhanced preset; the user can still pick another one from the list.
+const DEFAULT_PRESET_3D = 'CT-Chest-Contrast-Enhanced'
 const TOOLS = {
   crosshairs: CrosshairsTool.toolName, wl: WindowLevelTool.toolName, pan: PanTool.toolName, zoom: ZoomTool.toolName,
 }
@@ -112,7 +114,7 @@ export default function DicomWorkstation({
 
   const [phase, setPhase] = useState({ state: 'starting', error: '' })
   const [threeD, setThreeD] = useState({ state: 'idle', error: '' })
-  const [preset3d, setPreset3d] = useState('CT-Bone')
+  const [preset3d, setPreset3d] = useState(DEFAULT_PRESET_3D)
   const [progress, setProgress] = useState({ done: 0, total: volumeInstances(series).length })
   const [slices, setSlices] = useState({})
   const [axialInstanceId, setAxialInstanceId] = useState(null)
