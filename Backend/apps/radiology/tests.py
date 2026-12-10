@@ -2,6 +2,7 @@
 import datetime
 import io
 import tempfile
+import zipfile
 from unittest import mock
 
 import numpy as np
@@ -21,7 +22,7 @@ from apps.registry.test_api import PatientAPITestBase
 from apps.scheduling.models import Appointment
 
 from . import enhance, services
-from .models import DicomInstance, ImagingOrder, ImagingSlot
+from .models import DicomInstance, DicomStudy, ImagingOrder, ImagingSlot
 
 URL = "/api/radiology/orders/"
 MY = "/api/radiology/my-orders/"
@@ -714,7 +715,7 @@ class DicomUploadTests(RadiologyTestBase):
             acquired_by=self.rad.staff_profile,
         )
 
-    def synthetic_dicom(self, patient_id):
+    def synthetic_dicom(self, patient_id, study_uid=None, series_uid=None):
         meta = FileMetaDataset()
         meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
         meta.MediaStorageSOPInstanceUID = generate_uid()
@@ -722,8 +723,8 @@ class DicomUploadTests(RadiologyTestBase):
         ds = FileDataset("synthetic.dcm", {}, file_meta=meta, preamble=b"\0" * 128)
         ds.SOPClassUID = meta.MediaStorageSOPClassUID
         ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
-        ds.StudyInstanceUID = generate_uid()
-        ds.SeriesInstanceUID = generate_uid()
+        ds.StudyInstanceUID = study_uid or generate_uid()
+        ds.SeriesInstanceUID = series_uid or generate_uid()
         ds.PatientID = patient_id
         ds.Modality = "CT"
         ds.Rows = 8
@@ -738,6 +739,59 @@ class DicomUploadTests(RadiologyTestBase):
         output = io.BytesIO()
         ds.save_as(output, enforce_file_format=True)
         return output.getvalue()
+
+    def zip_of(self, files):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, payload in files.items():
+                archive.writestr(name, payload)
+        return SimpleUploadedFile("series.zip", buffer.getvalue(), content_type="application/zip")
+
+    def test_zip_upload_stores_every_slice_and_skips_duplicates_and_non_dicom(self):
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            self.acquire_order(self.own)
+            study_uid, series_uid = generate_uid(), generate_uid()
+            files = {f"HCC/slice{k}.dcm": self.synthetic_dicom(self.own.mrn, study_uid, series_uid) for k in range(3)}
+            files["HCC/readme.txt"] = b"not dicom"
+            self.as_(self.rad)
+            url = "/api/radiology/dicom-upload-zip/"
+            first = self.client.post(url, {"patient": self.own.pk, "file": self.zip_of(files)}, format="multipart")
+            self.assertEqual(first.status_code, 201, first.data)
+            self.assertEqual((first.data["uploaded"], first.data["duplicates"], len(first.data["failed"])), (3, 0, 1))
+            study = DicomStudy.objects.get(study_instance_uid=study_uid)
+            self.assertEqual(study.instances.count(), 3)
+
+            again = self.client.post(url, {"patient": self.own.pk, "file": self.zip_of(files)}, format="multipart")
+            self.assertEqual(again.status_code, 200, again.data)
+            self.assertEqual((again.data["uploaded"], again.data["duplicates"]), (0, 3))
+            self.assertEqual(study.instances.count(), 3)  # no slice stored twice
+
+    def test_zip_with_another_patients_id_needs_relink(self):
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            self.acquire_order(self.own)
+            study_uid = generate_uid()
+            files = {f"s{k}.dcm": self.synthetic_dicom("SOMEONE-ELSE", study_uid) for k in range(2)}
+            self.as_(self.rad)
+            url = "/api/radiology/dicom-upload-zip/"
+            refused = self.client.post(url, {"patient": self.own.pk, "file": self.zip_of(files)}, format="multipart")
+            self.assertEqual(refused.status_code, 400)
+            self.assertEqual(str(refused.data["code"]), "patient_id_mismatch")
+            self.assertFalse(DicomStudy.objects.filter(study_instance_uid=study_uid).exists())
+
+            relinked = self.client.post(url, {"patient": self.own.pk, "file": self.zip_of(files),
+                                              "relink_patient": "true"}, format="multipart")
+            self.assertEqual(relinked.status_code, 201, relinked.data)
+            self.assertEqual(relinked.data["uploaded"], 2)
+
+    def test_zip_upload_refuses_a_file_that_is_not_a_zip(self):
+        self.acquire_order(self.own)
+        self.as_(self.rad)
+        bad = SimpleUploadedFile("series.zip", b"plain text", content_type="application/zip")
+        response = self.client.post("/api/radiology/dicom-upload-zip/", {"patient": self.own.pk, "file": bad},
+                                    format="multipart")
+        self.assertEqual(response.status_code, 400)
 
     def test_radiologist_uploads_and_previews_valid_dicom(self):
         media = tempfile.mkdtemp()
@@ -792,6 +846,29 @@ class DicomUploadTests(RadiologyTestBase):
             )
             self.assertEqual(response.status_code, 400)
             self.assertIn("Patient ID", str(response.data))
+            self.assertEqual(response.data["code"], "patient_id_mismatch")
+            self.assertEqual(response.data["dicom_patient_id"], "DIFFERENT-MRN")
+
+    def test_mismatched_patient_id_is_relinked_when_asked(self):
+        from pydicom import dcmread
+        media = tempfile.mkdtemp()
+        with override_settings(MEDIA_ROOT=media, ORTHANC_URL=""):
+            self.as_(self.rad)
+            self.acquire_order(self.own)
+            upload = SimpleUploadedFile(
+                "other.dcm", self.synthetic_dicom("HCC_002"), content_type="application/dicom",
+            )
+            response = self.client.post(
+                "/api/radiology/dicom-upload/",
+                {"patient": self.own.pk, "file": upload, "relink_patient": "true"},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertEqual(response.data["relinked_from"], "HCC_002")
+            instance = DicomInstance.objects.get(pk=response.data["instance_id"])
+            self.assertEqual(instance.study.patient, self.own)
+            with instance.file.open("rb") as stored:
+                self.assertEqual(dcmread(stored).PatientID, self.own.mrn)
 
     def test_upload_permission_and_cross_patient_preview_are_restricted(self):
         payload = self.synthetic_dicom(self.own.mrn)
@@ -820,6 +897,23 @@ class DicomUploadTests(RadiologyTestBase):
             self.assertEqual(upload_response.status_code, 403)
             list_response = self.client.get(f"/api/radiology/patients/{self.own.pk}/dicom-studies/")
             self.assertEqual(list_response.status_code, 403)
+
+    @override_settings(DICOM_ALLOW_UNASSIGNED=True)
+    def test_unassigned_studies_are_listed_only_to_imaging_managers(self):
+        unassigned = DicomStudy.objects.create(
+            patient=None, uploaded_by=self.rad, study_instance_uid=generate_uid(),
+        )
+        DicomStudy.objects.create(
+            patient=self.own, uploaded_by=self.rad, study_instance_uid=generate_uid(),
+        )
+
+        self.as_(self.rad)
+        response = self.client.get("/api/radiology/dicom-studies/unassigned/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([study["study_id"] for study in response.data], [unassigned.study_id])
+
+        self.as_(self.hep)
+        self.assertEqual(self.client.get("/api/radiology/dicom-studies/unassigned/").status_code, 403)
 
 
 

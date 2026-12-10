@@ -12,7 +12,7 @@ Deviations from the ER diagram (recorded in LiverLink.md):
 - Additions: case_donor, input_snapshot, results, input_hash, ruleset_version, is_current, trigger,
   decided_at (assessment); rule_code, dedup_key, details, acknowledged_at, resolved_at, updated_at
   (alert). CDSSThreshold.updated_by points to accounts.User and may be empty.
-- analysis_id (→ AIAnalysis) is added in Phase B, when the imaging models exist.
+- analysis (→ AIAnalysis): the confirmed AI analysis the Milan check used, if any (Phase B).
 """
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
@@ -42,6 +42,9 @@ class CDSSAssessment(models.Model):
                              related_name='cdss_assessments')
     case_donor = models.ForeignKey('transplant.CaseDonor', null=True, blank=True, on_delete=models.PROTECT,
                                    related_name='cdss_assessments')
+    analysis = models.ForeignKey('ai_analysis.AIAnalysis', null=True, blank=True, on_delete=models.PROTECT,
+                                 related_name='cdss_assessments',
+                                 help_text='Confirmed AI analysis used by the Milan check (imaging-based input).')
     assessment_type = models.CharField(max_length=20, choices=AssessmentType.choices)
     meld_score = models.PositiveSmallIntegerField(null=True, blank=True)
     meld_na_score = models.PositiveSmallIntegerField(null=True, blank=True)

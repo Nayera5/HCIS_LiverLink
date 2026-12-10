@@ -28,175 +28,105 @@
   overflow-wrap: anywhere;
 }
 
-.dicom-layout {
-  display: grid;
-  grid-template-columns: minmax(180px, 220px) minmax(280px, 1fr);
-  gap: 16px;
-  min-height: 420px;
-}
-
+/* ---------- DICOM studies (upload and study list; viewing happens in the DICOM viewer page) ---------- */
 .dicom-study-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 460px;
-  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .dicom-study {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  border: 1px solid var(--border);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  border: 1px solid var(--color-border);
   border-radius: 8px;
-  padding: 10px;
+  padding: 12px 14px;
 }
 
-.dicom-study span {
-  color: var(--muted);
-  font-size: 12px;
+.dicom-study__title {
+  margin: 0;
+  font-size: 0.95rem;
+  color: var(--color-text-strong);
+  overflow-wrap: anywhere;
 }
 
-.dicom-instance {
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  padding: 7px 8px;
-  text-align: left;
-}
-
-.dicom-instance.is-active {
-  background: var(--primary-soft);
-  color: var(--primary);
-}
-
-.dicom-instance-row {
-  align-items: center;
-  display: flex;
-  gap: 4px;
-}
-
-.dicom-instance-row .dicom-instance {
-  flex: 1;
-  min-width: 0;
-}
-
-.dicom-instance-remove {
-  align-items: center;
-  background: transparent;
-  border: 0;
-  border-radius: 6px;
-  color: #b42318;
-  cursor: pointer;
-  display: inline-flex;
-  font-size: 20px;
-  height: 30px;
-  justify-content: center;
-  line-height: 1;
-  width: 30px;
-}
-
-.dicom-instance-remove:hover {
-  background: #fee4e2;
-}
-
-.dicom-viewer {
-  min-width: 0;
-}
-
-.dicom-controls {
+.dicom-study__facts {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-.dicom-enhance {
-  align-items: end;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  display: grid;
-  gap: 10px 14px;
-  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-  margin-bottom: 8px;
-  padding: 10px 12px;
-}
-
-.dicom-enhance__field {
-  display: flex;
-  flex-direction: column;
+  gap: 4px 16px;
+  margin: 4px 0 0;
   font-size: 0.8rem;
-  gap: 4px;
+  color: var(--color-text-muted);
 }
 
-.dicom-enhance__field span {
-  color: var(--muted);
-}
+.dicom-study__facts div { display: flex; gap: 4px; }
+.dicom-study__facts dt { font-weight: 400; }
+.dicom-study__facts dd { margin: 0; color: var(--color-text-strong); font-weight: 600; }
 
-.dicom-enhance__field select,
-.dicom-enhance__field input[type='range'] {
-  width: 100%;
-}
-
-.dicom-enhance__check {
-  align-items: center;
+.dicom-study__actions {
   display: flex;
-  font-size: 0.85rem;
-  gap: 6px;
-}
-
-.dicom-canvas {
-  align-items: center;
-  background: #111;
-  border-radius: 8px;
-  display: flex;
-  height: 420px;
-  justify-content: center;
-  overflow: hidden;
-  position: relative;
-  touch-action: none;
-  user-select: none;
-}
-
-.dicom-canvas img {
-  max-height: 390px;
-  max-width: 390px;
-  object-fit: contain;
-  transform-origin: center;
-  transition: transform 80ms linear;
-}
-
-.dicom-canvas--empty {
-  color: #bbb;
-}
-
-.dicom-overlay {
-  color: #e8e8e8;
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 0.75rem;
-  left: 10px;
-  pointer-events: none;
-  position: absolute;
-  text-shadow: 0 1px 2px #000;
-  top: 8px;
-}
-
-.dicom-overlay--hint {
-  bottom: 8px;
-  color: #9a9a9a;
-  top: auto;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 @media (max-width: 560px) {
   .filter-bar--imaging {
     grid-template-columns: 1fr;
   }
-  .dicom-layout {
-    grid-template-columns: 1fr;
-  }
-  .dicom-study-list {
-    max-height: 220px;
-  }
+}
+
+/* ---------- AI liver analysis and report ---------- */
+.ai-study {
+  display: grid;
+  gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid var(--color-border);
+}
+.ai-study:first-of-type { border-top: 0; padding-top: 0; }
+.ai-study__title { margin: 0; font-size: 1rem; color: var(--color-text-strong); }
+.ai-muted { color: var(--color-text-muted); font-size: 0.875rem; font-weight: 400; }
+.ai-run {
+  display: grid;
+  grid-template-columns: minmax(220px, 420px) auto;
+  gap: 12px;
+  align-items: end;
+}
+.ai-card, .ai-report, .ai-review {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.ai-review { background: var(--color-surface-muted); }
+.ai-review h4 { margin: 0; }
+.ai-card__head, .ai-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+.ai-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 16px;
+  margin: 0;
+}
+.ai-facts dt { color: var(--color-text-muted); font-size: 0.8rem; }
+.ai-facts dd { margin: 0; color: var(--color-text-strong); }
+.ai-review__row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 12px;
+  align-items: end;
+}
+@media (max-width: 640px) {
+  .ai-run { grid-template-columns: 1fr; }
 }

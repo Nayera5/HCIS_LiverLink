@@ -1,3 +1,4 @@
+import { Suspense, lazy } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import AuthProvider from './auth/AuthProvider'
 import { PublicOnly, RequireAuth, RequireCapability } from './auth/guards'
@@ -60,6 +61,10 @@ import { REPORT_CAPABILITIES } from './pages/Reports/reportDisplay'
 import UserCreatePage from './pages/Users/UserCreatePage'
 import UserDetailPage from './pages/Users/UserDetailPage'
 import UsersPage from './pages/Users/UsersPage'
+import ViewerErrorBoundary, { ViewerLoading } from './pages/Imaging/ViewerErrorBoundary'
+
+// The DICOM viewer pulls in Cornerstone3D (WebGL, vtk.js, web workers): loaded only when it is opened.
+const DicomStudyViewerPage = lazy(() => import('./pages/Imaging/DicomStudyViewerPage'))
 
 /*
  * Routes. Pages inside <RequireAuth> use the app shell (sidebar + top bar).
@@ -78,6 +83,18 @@ function App() {
           </Route>
 
           <Route element={<RequireAuth />}>
+            {/* DICOM viewer: a full-screen workspace of its own, outside the app shell (no sidebar / top bar).
+                Same sign-in, session and inactivity handling (AuthProvider) and the same imaging.view check. */}
+            <Route element={<RequireCapability capability="imaging.view" />}>
+              <Route path="imaging/studies/:studyId/viewer" element={(
+                <ViewerErrorBoundary>
+                  <Suspense fallback={<ViewerLoading />}>
+                    <DicomStudyViewerPage />
+                  </Suspense>
+                </ViewerErrorBoundary>
+              )} />
+            </Route>
+
             <Route element={<AppShell />}>
               <Route index element={<DashboardPage />} />
               <Route path="profile" element={<ProfilePage />} />

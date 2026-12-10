@@ -5,6 +5,9 @@ from . import views
 # Mounted under /api/radiology/ in config/urls.py.
 urlpatterns = [
     path("dicom-upload/", views.DicomUploadView.as_view(), name="dicom_upload"),
+    path("dicom-upload-zip/", views.DicomZipUploadView.as_view(), name="dicom_upload_zip"),
+    path("dicom-studies/unassigned/", views.UnassignedDicomStudyListView.as_view(), name="unassigned_dicom_studies"),
+    path("dicom-studies/<int:study_id>/", views.DicomStudyDetailView.as_view(), name="dicom_study_detail"),
     path("patients/<int:patient_id>/dicom-studies/", views.DicomStudyListView.as_view(), name="dicom_study_list"),
     path("dicom-instances/<int:instance_id>/preview/", views.DicomPreviewView.as_view(), name="dicom_preview"),
     path("dicom-instances/<int:instance_id>/info/", views.DicomInfoView.as_view(), name="dicom_info"),

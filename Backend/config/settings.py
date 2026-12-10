@@ -99,6 +99,18 @@ ORTHANC_URL = os.getenv('ORTHANC_URL', '').rstrip('/')
 ORTHANC_USERNAME = os.getenv('ORTHANC_USERNAME', '')
 ORTHANC_PASSWORD = os.getenv('ORTHANC_PASSWORD', '')
 DICOM_UPLOAD_MAX_SIZE = int(os.getenv('DICOM_UPLOAD_MAX_SIZE', str(50 * 1024 * 1024)))
+DICOM_ZIP_MAX_SIZE = int(os.getenv('DICOM_ZIP_MAX_SIZE', str(1024 * 1024 * 1024)))  # a whole CT series in one .zip
+DICOM_ALLOW_UNASSIGNED = os.getenv('DICOM_ALLOW_UNASSIGNED', 'False').lower() in ('true', '1', 'yes')
+
+# AI image analysis (module 9): the separate AI service in ai_service/ (FastAPI + TotalSegmentator).
+# Runs are sent and followed on a background thread; tests switch this off to run inline.
+AI_SERVICE_URL = os.getenv('AI_SERVICE_URL', 'http://127.0.0.1:8100').rstrip('/')
+AI_SERVICE_KEY = os.getenv('AI_SERVICE_KEY', '')
+AI_ANALYSIS_ASYNC = True
+AI_POLL_SECONDS = int(os.getenv('AI_POLL_SECONDS', '30'))
+AI_JOB_TIMEOUT_MINUTES = int(os.getenv('AI_JOB_TIMEOUT_MINUTES', '180'))
+# A series with fewer images is not a CT volume (e.g. one uploaded slice): the AI run is refused.
+AI_MIN_CT_SLICES = int(os.getenv('AI_MIN_CT_SLICES', '20'))
 
 # Application definition
 

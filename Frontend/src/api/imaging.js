@@ -1,4 +1,5 @@
 // Imaging orders and scan bookings API (backend: apps/radiology). Permissions are enforced server-side.
+import { API_URL } from './client'
 import { authFetch, authRequest, toQuery } from './http'
 
 const post = (path, body = {}) => authRequest(`/radiology/${path}`, { method: 'POST', body })
@@ -67,16 +68,47 @@ export function deleteScanSlot(id) {
 }
 
 // --- DICOM studies (backend-mediated, credentials never reach the browser) ----------------
-export function listDicomStudies(patientId) {
-  return authRequest(`/radiology/patients/${patientId}/dicom-studies/`)
+// imagingOrderId: only the studies linked to that order.
+export function listDicomStudies(patientId, { imagingOrderId = null } = {}) {
+  if (patientId == null) return authRequest('/radiology/dicom-studies/unassigned/')
+  const query = imagingOrderId ? `?imaging_order=${encodeURIComponent(imagingOrderId)}` : ''
+  return authRequest(`/radiology/patients/${patientId}/dicom-studies/${query}`)
 }
 
-export async function uploadDicom(patientId, file, imagingOrderId) {
+/**
+ * One study for the viewer: { study: {..., patient}, series: [{ series_instance_uid, series_description,
+ * modality, image_count, ordering, supported, unsupported_reason, warnings, instances: [{ instance_id,
+ * position_mm, file_available, file_url }] }] }. Slices are already in spatial order (see the backend).
+ */
+export function getDicomStudy(studyId) {
+  return authRequest(`/radiology/dicom-studies/${studyId}/`)
+}
+
+/** Absolute URL of a backend path such as "/api/radiology/dicom-instances/5/download/". */
+export function backendUrl(path) {
+  return new URL(path, `${API_URL}/`).href
+}
+
+// relinkPatient: accept a file whose DICOM Patient ID is someone else's; the server
+// rewrites it to the chosen patient's MRN (for test datasets such as HCC_002).
+export async function uploadDicom(patientId, file, imagingOrderId, relinkPatient = false) {
   const body = new FormData()
-  body.append('patient', patientId)
+  if (patientId != null) body.append('patient', patientId)
   body.append('file', file)
   if (imagingOrderId) body.append('imaging_order', imagingOrderId)
+  if (relinkPatient) body.append('relink_patient', 'true')
   return authRequest('/radiology/dicom-upload/', { method: 'POST', body })
+}
+
+// A whole series in one request: a .zip of DICOM files (any folder layout).
+// Returns { uploaded, duplicates, failed: [{ file, error }], study_ids, detail }.
+export async function uploadDicomZip(patientId, file, imagingOrderId, relinkPatient = false) {
+  const body = new FormData()
+  if (patientId != null) body.append('patient', patientId)
+  body.append('file', file)
+  if (imagingOrderId) body.append('imaging_order', imagingOrderId)
+  if (relinkPatient) body.append('relink_patient', 'true')
+  return authRequest('/radiology/dicom-upload-zip/', { method: 'POST', body })
 }
 
 // Viewer setup for one instance: default window, pixel range, presets, filters.

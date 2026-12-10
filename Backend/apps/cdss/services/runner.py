@@ -92,7 +92,8 @@ def run_liver(patient_id, trigger, *, dialysis=None, now=None):
         results = evaluate_liver(inputs, th, now)
         columns = {'meld_score': results['MELD'].values.get('meld'),
                    'meld_na_score': results['MELD'].values.get('meld_na'),
-                   'milan_status': results['MILAN'].values['milan_status']}
+                   'milan_status': results['MILAN'].values['milan_status'],
+                   'analysis_id': inputs['analysis_id']}
         recs = recommendations.for_liver(results['MELD'], results['MILAN'], results['AFP'])
         return _save(patient, T.LIVER, results, snapshot, columns, recs, trigger, now)
 
@@ -111,7 +112,8 @@ def run_donor(case_donor_id, trigger, *, now=None):
         donor_result = evaluate_donor(inp, th)
         results = {'DONOR': donor_result, 'MISSING_TEST': evaluate_checklist(checklist)}
         columns = {'grwr_percent': _decimal(donor_result.values['grwr_percent']),
-                   'remnant_percent': _decimal(donor_result.values['remnant_percent'])}
+                   'remnant_percent': _decimal(donor_result.values['remnant_percent']),
+                   'analysis_id': snapshot['volumetry'].get('analysis_id') if inp.volumetry else None}
         return _save(donor, T.DONOR, results, snapshot, columns, recommendations.for_donor(donor_result),
                      trigger, now, case=case_donor.case, case_donor=case_donor)
 

@@ -19,7 +19,7 @@ class AssessmentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CDSSAssessment
-        fields = ['id', 'assessment_type', 'patient', 'patient_mrn', 'patient_name', 'case', 'case_donor',
+        fields = ['id', 'assessment_type', 'patient', 'patient_mrn', 'patient_name', 'case', 'case_donor', 'analysis',
                   'meld_score', 'meld_na_score', 'milan_status', 'grwr_percent', 'remnant_percent',
                   'recommendation', 'decision', 'decision_reason', 'decided_by', 'decided_by_name', 'decided_at',
                   'is_current', 'trigger', 'ruleset_version', 'created_at', 'statuses', 'overall_status']

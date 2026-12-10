@@ -9,10 +9,12 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from apps.accounts.models import AuditLog, User
+from apps.billing.models import Service
 from apps.labs.models import LabResult
+from apps.radiology.models import ImagingOrder
 from apps.registry.models import Patient
 from apps.scheduling.models import Appointment
-from apps.transplant.models import TransplantCase
+from apps.transplant.models import CaseDonor, TransplantCase
 
 from .models import CDSSAssessment, CDSSThreshold, ClinicalAlert
 from .services import runner
@@ -36,13 +38,18 @@ class CdssApiBase(APITestCase):
         self.pat_user = User.objects.create_user('pat', 'pat@ll.test', 'Str0ng-Pass!2026', role='patient')
         self.patient.user = self.pat_user
         self.patient.save()
-        # Doctors see only patients they have an appointment with (registry.views.patients_visible_to).
+        # Visibility (registry.views.patients_visible_to): hepatologists and surgeons see patients they have
+        # an appointment with; radiologists see only patients whose scans they acquired.
         start = timezone.now() + datetime.timedelta(days=1)
-        for doctor in (self.hep, self.surgeon, self.rad):
+        for doctor in (self.hep, self.surgeon):
             Appointment.objects.create(patient=self.patient, staff=doctor.staff_profile, booked_by=self.coord,
                                        appointment_type='consultation', start_time=start,
                                        end_time=start + datetime.timedelta(minutes=30))
             start += datetime.timedelta(hours=1)
+        self.ct = Service.objects.create(code='IMG-CT-CDSS', name='CT abdomen', category='imaging', price=100)
+        ImagingOrder.objects.create(patient=self.patient, ordered_by=self.hep.staff_profile, billing_service=self.ct,
+                                    clinical_indication='Liver CT', status=ImagingOrder.Status.ACQUIRED,
+                                    acquired_by=self.rad.staff_profile)
         add_results(self.patient, self.hep, {**MELD_HIGH, '1742-6': 300})
         self.assessment, _ = runner.run_liver(self.patient.pk, 'test')
 
@@ -99,6 +106,16 @@ class RolePermissionTests(CdssApiBase):
         r = self.as_(self.hep).get(f'/api/cdss/patients/{other.pk}/summary/')
         self.assertEqual(r.status_code, 404)
 
+    def test_radiologist_sees_only_scanned_patients(self):
+        # An appointment does not give a radiologist access; only a scan they acquired does.
+        other = make_patient(first_name='Other')
+        start = timezone.now() + datetime.timedelta(days=2)
+        Appointment.objects.create(patient=other, staff=self.rad.staff_profile, booked_by=self.coord,
+                                   appointment_type='consultation', start_time=start,
+                                   end_time=start + datetime.timedelta(minutes=30))
+        self.assertEqual(self.as_(self.rad).get(f'/api/cdss/patients/{other.pk}/summary/').status_code, 404)
+        self.assertEqual(self.as_(self.rad).get(f'/api/cdss/patients/{self.patient.pk}/summary/').status_code, 200)
+
 
 class SummaryAndDetailTests(CdssApiBase):
     def test_summary_contents_and_audit(self):
@@ -153,6 +170,23 @@ class DecisionTests(CdssApiBase):
         runner.run_liver(self.patient.pk, 'test')
         r = self.as_(self.hep).post(self.url(), {'decision': 'accepted'}, format='json')
         self.assertEqual(r.status_code, 409)
+
+    def test_donor_assessment_can_be_viewed_and_decided_through_visible_recipient_case(self):
+        donor = make_patient(category='donor', first_name='Donor')
+        case = TransplantCase.objects.create(
+            recipient=self.patient,
+            referred_by=self.hep.staff_profile,
+            referral_date=timezone.localdate(),
+        )
+        case_donor = CaseDonor.objects.create(case=case, donor=donor)
+        assessment, _ = runner.run_donor(case_donor.pk, 'test')
+        client = self.as_(self.hep)
+
+        detail = client.get(f'/api/cdss/assessments/{assessment.pk}/')
+        self.assertEqual(detail.status_code, 200, detail.data)
+        response = client.post(self.url(assessment), {'decision': 'accepted'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['decision'], 'accepted')
 
 
 class AlertApiTests(CdssApiBase):

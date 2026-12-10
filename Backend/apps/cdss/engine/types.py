@@ -14,6 +14,7 @@ ABNORMAL_LAB = 'abnormal_lab'
 RISING_AFP = 'rising_afp'
 CRITERIA_NOT_MET = 'criteria_not_met'
 MISSING_TEST = 'missing_test'
+REVIEW_NEEDED = 'review_needed'
 INFO, WARNING, CRITICAL = 'info', 'warning', 'critical'
 
 
@@ -77,13 +78,15 @@ class LesionInput:
 
 @dataclass
 class MilanInput:
-    """None of this exists before Phase B; the collector then passes no MilanInput at all."""
+    """Confirmed imaging of a patient: the newest accepted/edited AI analysis and its study's report."""
 
     has_confirmed_analysis: bool
     has_signed_report: bool
     vascular_invasion: str | None      # present / absent / indeterminate / None
     extrahepatic_spread: str | None
     lesions: list = field(default_factory=list)   # list[LesionInput]
+    stale: str = ''                    # set when the confirmed imaging is too old: what is needed instead
+    awaiting_review: list = field(default_factory=list)   # [analysis_id] of finished AI runs not reviewed yet
 
 
 @dataclass
@@ -103,4 +106,5 @@ class DonorInput:
     recipient_blood_group: str | None
     recipient_weight_kg: float | None
     volumetry: VolumetryInput | None = None
-    imaging_available: bool = False     # False until the Phase B imaging models exist
+    imaging_available: bool = False     # True since donor volumetry exists (Phase B)
+    volumetry_missing: str = ''         # why a confirmed split is not used (e.g. too old); shown as the missing input

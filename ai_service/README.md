@@ -112,6 +112,8 @@ What the service does to stay fast:
 | `AI_SEGMENTS` | `1` | `0` skips the Couinaud segment task |
 | `AI_MAX_UPLOAD_MB` | `1024` | Largest upload accepted |
 | `AI_RESAMPLE_THREADS`, `AI_SAVING_THREADS` | `1` | TotalSegmentator worker threads (more is faster but uses more RAM) |
+| `AI_CROP_MARGIN_MM` | `20` | The precise models run only on the CT around the roughly located liver, plus this margin (less memory and time) |
+| `AI_MIN_CT_SLICES` | `20` | A CT with fewer slices is refused (single images are not a volume) |
 
 ## Clean-up rules applied to the model output
 

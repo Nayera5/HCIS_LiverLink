@@ -1,7 +1,7 @@
 """Ruleset version, rule sources and threshold defaults (the single list used by seeding and validation)."""
 
 # Change this whenever a rule or formula changes: it is stored with every assessment.
-RULESET_VERSION = 'cdss-2026.12-a'
+RULESET_VERSION = 'cdss-2026.12-c'   # b: Milan uses confirmed AI imaging; c: donor GRWR/remnant use volumetry
 
 SOURCES = {
     'MELD': 'OPTN MELD/PELD calculator user guide (MELD, MELD-Na, MELD 3.0): '

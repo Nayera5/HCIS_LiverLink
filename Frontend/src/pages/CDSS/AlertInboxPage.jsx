@@ -19,7 +19,7 @@ import './CDSS.css'
 
 const PAGE_SIZE = 20
 const FILTER_KEYS = ['status', 'severity', 'alert_type', 'patient', 'page']
-const POLL_MS = 60_000
+const POLL_MS = 1_000
 
 export default function AlertInboxPage() {
   const [searchParams, setSearchParams] = useSearchParams()

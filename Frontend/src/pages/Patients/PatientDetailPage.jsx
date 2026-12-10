@@ -13,7 +13,8 @@ import SelectField from '../../components/ui/SelectField'
 import { useApi } from '../../hooks/useApi'
 import { formatDate } from '../../utils/format'
 import ConsentsPanel from '../Consents/ConsentsPanel'
-import DicomViewerPanel from '../Imaging/DicomViewerPanel'
+import AiAnalysisPanel from '../Imaging/AiAnalysisPanel'
+import DicomStudiesPanel from '../Imaging/DicomStudiesPanel'
 import PatientForm from './PatientForm'
 import { ageSex, CATEGORY_LABELS, CATEGORY_OPTIONS, categoryBadge, patientName } from './patientDisplay'
 import './Patients.css'
@@ -185,7 +186,8 @@ export default function PatientDetailPage() {
             </div>
           </div>
         )}
-        {!editing && can('imaging.view') && <DicomViewerPanel patientId={patient.id} />}
+        {!editing && can('imaging.view') && <DicomStudiesPanel patientId={patient.id} />}
+        {!editing && can('imaging.view') && <AiAnalysisPanel patientId={patient.id} />}
       </div>
     </>
   )

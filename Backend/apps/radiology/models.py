@@ -138,7 +138,7 @@ class DicomStudy(models.Model):
 
     study_id = models.AutoField(primary_key=True)
     patient = models.ForeignKey(
-        "registry.Patient", on_delete=models.PROTECT,
+        "registry.Patient", on_delete=models.PROTECT, null=True, blank=True,
         related_name="dicom_studies", db_column="patient_id",
     )
     uploaded_by = models.ForeignKey(
