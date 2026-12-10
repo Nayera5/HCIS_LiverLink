@@ -3,6 +3,7 @@ import io
 import shutil
 import tempfile
 import zipfile
+from pathlib import Path
 
 import pydicom
 from decimal import Decimal
@@ -49,7 +50,8 @@ def tiny_dicom(series_uid):
 SEG_BYTES = tiny_dicom('1.2.3.999')
 
 
-@override_settings(AI_ANALYSIS_ASYNC=False, AI_POLL_SECONDS=0, AI_JOB_TIMEOUT_MINUTES=0)  # a job still running fails at once
+@override_settings(AI_ANALYSIS_ASYNC=False, AI_POLL_SECONDS=0, AI_JOB_TIMEOUT_MINUTES=0,  # a job still running fails at once
+                   AI_MIN_CT_SLICES=1)  # the test series hold one or two tiny images
 class AIAnalysisBase(RadiologyTestBase):
     def setUp(self):
         super().setUp()
@@ -148,6 +150,31 @@ class AIAnalysisTests(AIAnalysisBase):
         self.running_analysis()
         self.assertEqual(self.run_ai().status_code, 400)  # this series is already being analysed
         self.assertEqual(self.run_ai(series=OTHER_SERIES).status_code, 201)
+
+    def test_series_too_short_for_a_volume_is_refused(self):
+        submit = self.fake_service()
+        with override_settings(AI_MIN_CT_SLICES=2):
+            r = self.run_ai(series=OTHER_SERIES)  # one image
+            self.assertEqual(r.status_code, 400)
+            self.assertIn('at least 2 slices', str(r.data))
+            self.assertEqual(self.run_ai().status_code, 201)  # two images
+        self.assertEqual(submit.call_count, 1)
+
+    def test_removing_the_last_image_keeps_a_study_that_has_an_analysis(self):
+        self.fake_service(job_status='failed', result=None, error='boom')
+        self.run_ai(series=OTHER_SERIES)
+        item = self.study.instances.get(series_instance_uid=OTHER_SERIES)
+        others = list(self.study.instances.exclude(pk=item.pk))
+        for other in others:  # leave only the one image
+            other.delete()
+        path = item.file.path
+        self.as_(self.rad)
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.delete(f'/api/radiology/dicom-instances/{item.pk}/')
+        self.assertEqual(r.status_code, 204)
+        self.assertFalse(DicomInstance.objects.filter(pk=item.pk).exists())
+        self.assertTrue(DicomStudy.objects.filter(pk=self.study.pk).exists())  # the analysis still points to it
+        self.assertFalse(Path(path).exists())
 
     def test_timeout_ends_as_failed(self):
         self.fake_service(job_status='running')

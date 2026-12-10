@@ -56,8 +56,13 @@ def ct_series(study):
 
 
 def request_analysis(study, staff, series_instance_uid, acquisition_number=''):
-    if not study.instances.filter(series_instance_uid=series_instance_uid).exists():
+    images = study.instances.filter(series_instance_uid=series_instance_uid).count()
+    if not images:
         raise AnalysisError('This series is not in the study.')
+    minimum = getattr(settings, 'AI_MIN_CT_SLICES', 20)
+    if images < minimum:
+        raise AnalysisError(f'This series has {images} image(s); the AI needs a CT volume of at least '
+                            f'{minimum} slices. Upload the whole series.')
     if AIAnalysis.objects.filter(study=study, series_instance_uid=series_instance_uid,
                                  acquisition_number=acquisition_number,
                                  status__in=[S.QUEUED, S.RUNNING]).exists():

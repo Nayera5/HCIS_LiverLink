@@ -83,6 +83,17 @@ export async function uploadDicom(patientId, file, imagingOrderId, relinkPatient
   return authRequest('/radiology/dicom-upload/', { method: 'POST', body })
 }
 
+// A whole series in one request: a .zip of DICOM files (any folder layout).
+// Returns { uploaded, duplicates, failed: [{ file, error }], study_ids, detail }.
+export async function uploadDicomZip(patientId, file, imagingOrderId, relinkPatient = false) {
+  const body = new FormData()
+  if (patientId != null) body.append('patient', patientId)
+  body.append('file', file)
+  if (imagingOrderId) body.append('imaging_order', imagingOrderId)
+  if (relinkPatient) body.append('relink_patient', 'true')
+  return authRequest('/radiology/dicom-upload-zip/', { method: 'POST', body })
+}
+
 // Viewer setup for one instance: default window, pixel range, presets, filters.
 export function fetchDicomInfo(instanceId) {
   return authRequest(`/radiology/dicom-instances/${instanceId}/info/`)

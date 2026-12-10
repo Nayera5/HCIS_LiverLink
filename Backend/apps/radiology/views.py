@@ -20,7 +20,7 @@ Radiology API (module 7), mounted at /api/radiology/. Capabilities (apps/account
 Orders are never edited or deleted: a wrong order is cancelled. Every write is audited (see services.py).
 """
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Prefetch, Q
+from django.db.models import Exists, OuterRef, Prefetch, ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
@@ -472,6 +472,114 @@ class UnassignedDicomStudyListView(APIView):
         return Response(study_rows(DicomStudy.objects.filter(patient__isnull=True, uploaded_by=request.user)))
 
 
+def dicom_upload_target(request):
+    """(patient, imaging_order) from an upload request, checked against the caller's rights."""
+    patient_id = request.data.get("patient")
+    if not patient_id and not getattr(settings, "DICOM_ALLOW_UNASSIGNED", False):
+        raise ValidationError({"patient": "Choose the patient associated with this DICOM file."})
+
+    patient = None
+    if patient_id:
+        try:
+            patient = Patient.objects.get(pk=int(patient_id))
+        except (Patient.DoesNotExist, TypeError, ValueError):
+            raise ValidationError({"patient": "Choose an existing patient."})
+        if not radiologist_may_access_patient(request.user, patient):
+            raise PermissionDenied("You can upload DICOM files only for a patient whose scan you acquired.")
+
+    imaging_order = None
+    imaging_order_id = request.data.get("imaging_order")
+    if imaging_order_id:
+        try:
+            imaging_order = ImagingOrder.objects.get(pk=int(imaging_order_id), patient=patient)
+        except (ImagingOrder.DoesNotExist, TypeError, ValueError):
+            raise ValidationError({"imaging_order": "Choose an imaging order belonging to this patient."})
+        staff = get_staff_profile(request.user)
+        if staff is not None and staff.job_title == "radiologist":
+            owns_acquired_order = imaging_order.status == ImagingOrder.Status.ACQUIRED and (
+                imaging_order.acquired_by_id == staff.pk
+                or imaging_order.appointments.filter(
+                    imaging_slot__created_by=staff,
+                    status=Appointment.Status.COMPLETED,
+                ).exists()
+            )
+            if not owns_acquired_order:
+                raise PermissionDenied("You can upload DICOM files only for your acquired imaging order.")
+    return patient, imaging_order
+
+
+def wants_relink(request):
+    return str(request.data.get("relink_patient", "")).lower() in ("1", "true", "yes")
+
+
+def store_dicom(request, file_bytes, file_name, patient, imaging_order, relink):
+    """Validate one DICOM file and store it. Returns (study, instance, relinked_from, duplicate).
+
+    A file whose SOP Instance UID is already in the study is not stored again (duplicate=True).
+    Raises ValidationError (code patient_id_mismatch when the Patient ID belongs to someone else)."""
+    from django.core.files.base import ContentFile
+    from io import BytesIO
+
+    if not file_bytes:
+        raise ValidationError({"file": "The uploaded DICOM file is empty."})
+    relinked_from = ""
+    try:
+        try:
+            dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
+        except PatientIdMismatch as exc:
+            if not relink:
+                raise ValidationError({
+                    "file": str(exc),
+                    "code": "patient_id_mismatch",
+                    "dicom_patient_id": exc.dicom_patient_id,
+                })
+            file_bytes, relinked_from = relink_to_patient(file_bytes, patient)
+            dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
+
+        study = None
+        if metadata["study_instance_uid"]:
+            study = DicomStudy.objects.filter(
+                patient=patient, study_instance_uid=metadata["study_instance_uid"]).first()
+            if study is not None:
+                existing = study.instances.filter(sop_instance_uid=metadata["sop_instance_uid"]).first()
+                if existing is not None:
+                    return study, existing, "", True
+
+        preview_png(dataset)
+        orthanc_study_id, orthanc_instance_id = orthanc_upload(file_bytes)
+        orthanc_study_id = orthanc_study_id or ""
+    except DicomValidationError as exc:
+        raise ValidationError({"file": str(exc)})
+
+    if study is None:
+        study = DicomStudy.objects.create(
+            patient=patient,
+            study_instance_uid=metadata["study_instance_uid"],
+            uploaded_by=request.user,
+            imaging_order=imaging_order,
+            study_description=metadata["study_description"],
+            study_date=metadata["study_date"],
+            modality=metadata["modality"],
+            orthanc_study_id=orthanc_study_id,
+        )
+
+    instance = DicomInstance(study=study)
+    instance.file.save(file_name or "image.dcm", ContentFile(file_bytes), save=False)
+    for key in (
+        "series_instance_uid", "series_description", "instance_number", "rows", "columns",
+        "pixel_spacing", "image_orientation_patient", "image_position_patient",
+        "transfer_syntax_uid", "sop_instance_uid",
+    ):
+        setattr(instance, key, metadata[key])
+    instance.orthanc_instance_id = orthanc_instance_id or ""
+    instance.save()
+    audit(
+        request, A.CREATE, "radiology.dicominstance", entity_id=instance.pk, patient=patient,
+        reason=f"DICOM Patient ID {relinked_from} relinked to {patient.mrn}" if relinked_from else "",
+    )
+    return study, instance, relinked_from, False
+
+
 class DicomUploadView(APIView):
     """POST /api/radiology/dicom-upload/ multipart {patient?, imaging_order?, file, relink_patient?}
 
@@ -485,115 +593,105 @@ class DicomUploadView(APIView):
 
     @transaction.atomic
     def post(self, request):
-        patient_id = request.data.get("patient")
+        patient, imaging_order = dicom_upload_target(request)
         uploaded = request.data.get("file")
-        unassigned = not patient_id
-        if unassigned and not getattr(settings, "DICOM_ALLOW_UNASSIGNED", False):
-            raise ValidationError({"patient": "Choose the patient associated with this DICOM file."})
         if uploaded is None:
             raise ValidationError({"file": "Choose a DICOM file."})
         if uploaded.size > getattr(settings, "DICOM_UPLOAD_MAX_SIZE", 50 * 1024 * 1024):
             raise ValidationError({"file": "The DICOM file exceeds the 50 MB upload limit."})
 
-        patient = None
-        if not unassigned:
-            try:
-                patient = Patient.objects.get(pk=int(patient_id))
-            except (Patient.DoesNotExist, TypeError, ValueError):
-                raise ValidationError({"patient": "Choose an existing patient."})
-            if not radiologist_may_access_patient(request.user, patient):
-                raise PermissionDenied("You can upload DICOM files only for a patient whose scan you acquired.")
-
-        imaging_order = None
-        imaging_order_id = request.data.get("imaging_order")
-        if imaging_order_id:
-            try:
-                imaging_order = ImagingOrder.objects.get(pk=int(imaging_order_id), patient=patient)
-            except (ImagingOrder.DoesNotExist, TypeError, ValueError):
-                raise ValidationError({"imaging_order": "Choose an imaging order belonging to this patient."})
-            staff = get_staff_profile(request.user)
-            if staff is not None and staff.job_title == "radiologist":
-                owns_acquired_order = imaging_order.status == ImagingOrder.Status.ACQUIRED and (
-                    imaging_order.acquired_by_id == staff.pk
-                    or imaging_order.appointments.filter(
-                        imaging_slot__created_by=staff,
-                        status=Appointment.Status.COMPLETED,
-                    ).exists()
-                )
-                if not owns_acquired_order:
-                    raise PermissionDenied("You can upload DICOM files only for your acquired imaging order.")
-
-        file_bytes = uploaded.read()
-        if not file_bytes:
-            raise ValidationError({"file": "The uploaded DICOM file is empty."})
-
-        from django.core.files.base import ContentFile
-        from io import BytesIO
-        relink = str(request.data.get("relink_patient", "")).lower() in ("1", "true", "yes")
-        relinked_from = ""
-        try:
-            try:
-                dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
-            except PatientIdMismatch as exc:
-                if not relink:
-                    raise ValidationError({
-                        "file": str(exc),
-                        "code": "patient_id_mismatch",
-                        "dicom_patient_id": exc.dicom_patient_id,
-                    })
-                file_bytes, relinked_from = relink_to_patient(file_bytes, patient)
-                dataset, metadata = parse_dicom(BytesIO(file_bytes), patient)
-            preview_png(dataset)
-            orthanc_study_id, orthanc_instance_id = orthanc_upload(file_bytes)
-            orthanc_study_id = orthanc_study_id or ""
-            orthanc_instance_id = orthanc_instance_id or ""
-        except DicomValidationError as exc:
-            raise ValidationError({"file": str(exc)})
-
-        if metadata["study_instance_uid"]:
-            study, _ = DicomStudy.objects.get_or_create(
-                patient=patient,
-                study_instance_uid=metadata["study_instance_uid"],
-                defaults={
-                    "uploaded_by": request.user,
-                    "imaging_order": imaging_order,
-                    "study_description": metadata["study_description"],
-                    "study_date": metadata["study_date"],
-                    "modality": metadata["modality"],
-                    "orthanc_study_id": orthanc_study_id,
-                },
-            )
-        else:
-            study = DicomStudy.objects.create(
-                patient=patient,
-                uploaded_by=request.user,
-                imaging_order=imaging_order,
-                study_description=metadata["study_description"],
-                study_date=metadata["study_date"],
-                modality=metadata["modality"],
-                orthanc_study_id=orthanc_study_id,
-            )
-
-        instance = DicomInstance(study=study)
-        instance.file.save(uploaded.name or "image.dcm", ContentFile(file_bytes), save=False)
-        for key in (
-            "series_instance_uid", "series_description", "instance_number", "rows", "columns",
-            "pixel_spacing", "image_orientation_patient", "image_position_patient",
-            "transfer_syntax_uid", "sop_instance_uid",
-        ):
-            setattr(instance, key, metadata[key])
-        instance.orthanc_instance_id = orthanc_instance_id or ""
-        instance.save()
-        audit(
-            request, A.CREATE, "radiology.dicominstance", entity_id=instance.pk, patient=patient,
-            reason=f"DICOM Patient ID {relinked_from} relinked to {patient.mrn}" if relinked_from else "",
-        )
+        study, instance, relinked_from, duplicate = store_dicom(
+            request, uploaded.read(), uploaded.name, patient, imaging_order, wants_relink(request))
         return Response({
             "study_id": study.study_id,
             "instance_id": instance.instance_id,
             "relinked_from": relinked_from,
-            "detail": "DICOM image uploaded and validated.",
-        }, status=status.HTTP_201_CREATED)
+            "duplicate": duplicate,
+            "detail": "This DICOM image was already uploaded." if duplicate else "DICOM image uploaded and validated.",
+        }, status=status.HTTP_200_OK if duplicate else status.HTTP_201_CREATED)
+
+
+class DicomZipUploadView(APIView):
+    """POST /api/radiology/dicom-upload-zip/ multipart {patient?, imaging_order?, file (.zip), relink_patient?}
+
+    Every DICOM file in the zip (any folder) is validated and stored like a single upload.
+    Files that are not DICOM or fail validation are listed in `failed`; the others are kept.
+    Slices already uploaded are skipped. A Patient ID mismatch refuses the whole zip
+    (code patient_id_mismatch) unless relink_patient=true.
+    """
+
+    permission_classes = [IsAuthenticated, HasCapability("imaging.manage")]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        import zipfile
+
+        patient, imaging_order = dicom_upload_target(request)
+        uploaded = request.data.get("file")
+        if uploaded is None:
+            raise ValidationError({"file": "Choose a .zip file of DICOM images."})
+        max_zip = getattr(settings, "DICOM_ZIP_MAX_SIZE", 1024 * 1024 * 1024)
+        if uploaded.size > max_zip:
+            raise ValidationError({"file": f"The zip exceeds the {max_zip // (1024 * 1024)} MB upload limit."})
+        if not zipfile.is_zipfile(uploaded):
+            raise ValidationError({"file": "The file is not a valid .zip archive."})
+        uploaded.seek(0)
+
+        max_file = getattr(settings, "DICOM_UPLOAD_MAX_SIZE", 50 * 1024 * 1024)
+        relink = wants_relink(request)
+        stored, duplicates, failed, relinked_from, study_ids = 0, 0, [], "", set()
+        with zipfile.ZipFile(uploaded) as archive:
+            members = [m for m in archive.infolist()
+                       if not m.is_dir() and not m.filename.startswith("__MACOSX/")
+                       and not m.filename.rsplit("/", 1)[-1].startswith(".")]
+            if not members:
+                raise ValidationError({"file": "The zip is empty."})
+            if len(members) > getattr(settings, "DICOM_ZIP_MAX_FILES", 5000):
+                raise ValidationError({"file": "The zip holds too many files."})
+
+            with transaction.atomic():
+                for member in members:
+                    name = member.filename.rsplit("/", 1)[-1]
+                    if member.file_size > max_file:
+                        failed.append({"file": member.filename, "error": "File exceeds the 50 MB limit."})
+                        continue
+                    try:
+                        with transaction.atomic():  # one bad file does not undo the others
+                            study, _, relinked, duplicate = store_dicom(
+                                request, archive.read(member), name, patient, imaging_order, relink)
+                    except ValidationError as exc:
+                        detail = exc.detail if isinstance(exc.detail, dict) else {"file": exc.detail}
+                        if str(detail.get("code", "")) == "patient_id_mismatch":
+                            raise  # undo the whole zip: the radiologist must confirm the relink first
+                        message = detail.get("file", "Not a valid DICOM image.")
+                        failed.append({"file": member.filename,
+                                       "error": str(message[0] if isinstance(message, list) else message)})
+                        continue
+                    study_ids.add(study.study_id)
+                    relinked_from = relinked_from or relinked
+                    if duplicate:
+                        duplicates += 1
+                    else:
+                        stored += 1
+
+        if not stored and not duplicates:
+            raise ValidationError({
+                "file": "No DICOM image in the zip could be uploaded.",
+                "failed": failed[:20],
+            })
+        parts = [f"{stored} DICOM image{'s' if stored != 1 else ''} uploaded"]
+        if duplicates:
+            parts.append(f"{duplicates} already uploaded")
+        if failed:
+            parts.append(f"{len(failed)} skipped")
+        return Response({
+            "uploaded": stored,
+            "duplicates": duplicates,
+            "failed": failed,
+            "study_ids": sorted(study_ids),
+            "relinked_from": relinked_from,
+            "detail": ", ".join(parts) + ".",
+        }, status=status.HTTP_201_CREATED if stored else status.HTTP_200_OK)
 
 
 def dicom_instance_for_request(request, instance_id):
@@ -719,14 +817,21 @@ class DicomInstanceDeleteView(APIView):
 
         patient = study.patient
         instance_id_value = instance.pk
-        if instance.file:
-            instance.file.close()
-            instance.file.delete(save=False)
-        instance.delete()
-        if not study.instances.exists():
-            study.delete()
-        audit(request, A.DELETE, "radiology.dicominstance",
-              entity_id=instance_id_value, patient=patient)
+        stored_file = instance.file.name
+        storage = instance.file.storage
+        with transaction.atomic():
+            instance.delete()
+            # An empty study is removed unless an AI analysis or a report still points to it.
+            if not study.instances.exists():
+                try:
+                    with transaction.atomic():
+                        study.delete()
+                except ProtectedError:
+                    pass
+            audit(request, A.DELETE, "radiology.dicominstance",
+                  entity_id=instance_id_value, patient=patient)
+            if stored_file:  # only once the database change is committed
+                transaction.on_commit(lambda: storage.delete(stored_file))
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

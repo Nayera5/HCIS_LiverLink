@@ -67,6 +67,21 @@ def hu_from_file(path):
 
 
 class DicomSegTests(unittest.TestCase):
+    def setUp(self):
+        minimum = pipeline.MIN_CT_SLICES
+        pipeline.MIN_CT_SLICES = 1  # the fake volumes have only a few slices
+        self.addCleanup(setattr, pipeline, 'MIN_CT_SLICES', minimum)
+
+    def test_too_few_slices_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            sitk.WriteImage(sitk.Image(8, 8, 1, sitk.sitkInt16), str(tmp / 'ct.nii.gz'))
+            job = tmp / 'job'
+            job.mkdir()
+            pipeline.MIN_CT_SLICES = 2
+            with self.assertRaisesRegex(pipeline.PipelineError, 'only 1 slice'):
+                pipeline.load_ct(tmp / 'ct.nii.gz', job)
+
     def test_seg_frames_match_their_own_dicom_slice(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

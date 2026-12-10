@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { deleteDicomInstance, fetchDicomInfo, fetchDicomPreview, listDicomStudies, uploadDicom } from '../../api/imaging'
+import { deleteDicomInstance, fetchDicomInfo, fetchDicomPreview, listDicomStudies, uploadDicom, uploadDicomZip } from '../../api/imaging'
 import { getErrorMessage } from '../../api/auth'
 import { useAuth } from '../../auth/authContext'
 import Alert from '../../components/ui/Alert'
@@ -37,6 +37,7 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null,onUp
   const [rendering, setRendering] = useState(false)
   const drag = useRef(null)
   const inputRef = useRef(null)
+  const zipInputRef = useRef(null)
 
   const reload = async () => {
     setError('')
@@ -191,6 +192,42 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null,onUp
     if (done) onUploaded?.()
   }
 
+  const uploadZip = async (event) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setUploading(true)
+    setError('')
+    setFlash('')
+    setProgress('ZIP')
+    let result = null
+    try {
+      try {
+        result = await uploadDicomZip(patientId, file, imagingOrderId)
+      } catch (err) {
+        if (err?.data?.code !== 'patient_id_mismatch') throw err
+        const relink = window.confirm(
+          `These DICOM files carry Patient ID "${err.data.dicom_patient_id}", not this patient's.\n\n` +
+          'Attach them to this patient anyway? Their Patient ID will be replaced with this patient\'s MRN.',
+        )
+        if (!relink) throw new Error('Upload cancelled: the Patient ID was not relinked.', { cause: err })
+        result = await uploadDicomZip(patientId, file, imagingOrderId, true)
+      }
+      setFlash(result.detail)
+      if (result.failed?.length) {
+        const names = result.failed.slice(0, 3).map((f) => `${f.file.split('/').pop()}: ${f.error}`)
+        setError(`${result.failed.length} file(s) in the zip skipped. ${names.join(' · ')}${result.failed.length > 3 ? ' …' : ''}`)
+      }
+    } catch (err) {
+      setError(getErrorMessage(err, 'Could not upload the zip.'))
+    } finally {
+      setUploading(false)
+      setProgress('')
+    }
+    await reload()
+    if (result?.uploaded) onUploaded?.()
+  }
+
   const removeInstance = async () => {
     if (!deleteTarget) return
     setDeleting(true)
@@ -198,13 +235,18 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null,onUp
     setFlash('')
     try {
       const response = await deleteDicomInstance(deleteTarget.instance_id)
-      if (!response.ok) throw new Error('Could not remove this DICOM instance.')
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.detail || 'Could not remove this DICOM instance.')
+      }
       if (selected?.instance_id === deleteTarget.instance_id) selectInstance(null)
       setFlash('DICOM instance removed.')
       setDeleteTarget(null)
       await reload()
     } catch (err) {
       setError(getErrorMessage(err, 'Could not remove this DICOM instance.'))
+      setDeleteTarget(null)
+      await reload().catch(() => {}) // show what the server holds now
     } finally {
       setDeleting(false)
     }
@@ -241,9 +283,16 @@ export default function DicomViewerPanel({ patientId, imagingOrderId = null,onUp
       action={can('imaging.manage') && (
         <>
           <input ref={inputRef} type="file" accept=".dcm,application/dicom" multiple hidden onChange={upload} />
+          <input ref={zipInputRef} type="file" accept=".zip,application/zip,application/x-zip-compressed"
+            hidden onChange={uploadZip} />
           <Button variant="primary" size="sm" disabled={uploading}
             onClick={() => inputRef.current?.click()}>
-            {uploading ? `Uploading ${progress}…` : 'Upload DICOM files'}
+            {uploading ? (progress === 'ZIP' ? 'Uploading ZIP…' : `Uploading ${progress}…`) : 'Upload DICOM files'}
+          </Button>
+          <Button variant="secondary" size="sm" disabled={uploading}
+            title="One .zip with the whole series (e.g. 200+ slices): much faster than single files"
+            onClick={() => zipInputRef.current?.click()}>
+            Upload ZIP
           </Button>
         </>
       )}
