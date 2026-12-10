@@ -305,6 +305,8 @@ def analyse(job_dir, input_path, series_uid=None, acquisition_number=None, inclu
         'liver_model': '3 mm (fast)' if fast_liver else '1.5 mm (full)',
         'input': input_info,
         'liver_volume_ml': round(measurements.volume_ml(liver, spacing_zyx), 1),
+        # Couinaud segment volumes (empty when the segments step was skipped): donor graft / remnant split
+        'segment_volumes_ml': measurements.segment_volumes_ml(segment_masks, liver, spacing_zyx),
         'lesion_count': len(lesions),
         'total_lesion_volume_ml': round(sum(l['volume_ml'] for l in lesions), 2),
         'lesions': lesions,

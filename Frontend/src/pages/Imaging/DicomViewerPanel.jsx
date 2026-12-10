@@ -10,7 +10,7 @@ import { ScanIcon } from '../../components/ui/icons'
 import { formatDate } from '../../utils/format'
 import './Imaging.css'
 
-export default function DicomViewerPanel({ patientId, imagingOrderId = null }) {
+export default function DicomViewerPanel({ patientId, imagingOrderId = null, onUploaded }) {
   const PRESET_LABELS = { liver: 'Liver', vessels: 'Vessels (CTA)', abdomen: 'Abdomen', lung: 'Lung', bone: 'Bone' }
   const NO_ENHANCEMENT = { filter: 'none', strength: 0.5, invert: false }
   const PREVIEW_DELAY_MS = 200

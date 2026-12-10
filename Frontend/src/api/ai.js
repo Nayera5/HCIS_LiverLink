@@ -32,6 +32,27 @@ export function reviewAnalysis(id, data) {
   return authRequest(`/ai/analyses/${id}/review/`, { method: 'POST', body: data })
 }
 
+/**
+ * Donor volumetry of a reviewed AI analysis: { segment_volumes_ml, total_volume_ml, proposals: {graft_type:
+ * {graft_volume_ml, remnant_volume_ml, remnant_percent}}, cases: [{case_donor, case, recipient_name, ...}],
+ * reviewed, volumetry (confirmed split or null), outdated }.
+ */
+export function getVolumetry(id) {
+  return authRequest(`/ai/analyses/${id}/volumetry/`)
+}
+
+/** data: { graft_type, graft_volume_ml, remnant_volume_ml, case_donor? }. The CDSS donor check re-runs. */
+export function confirmVolumetry(id, data) {
+  return authRequest(`/ai/analyses/${id}/volumetry/`, { method: 'POST', body: data })
+}
+
+/** Graft types and their Couinaud segments (same as the backend). Segment I stays with the donor. */
+export const GRAFT_TYPES = [
+  { value: 'right_lobe', label: 'Right lobe (V–VIII)' },
+  { value: 'left_lobe', label: 'Left lobe (II–IV)' },
+  { value: 'left_lateral_segment', label: 'Left lateral segment (II–III)' },
+]
+
 /** The DICOM SEG file (liver + lesions) as a Blob. */
 export async function downloadSegmentation(id) {
   const response = await authFetch(`/ai/analyses/${id}/segmentation/`)

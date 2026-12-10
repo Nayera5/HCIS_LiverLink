@@ -173,9 +173,44 @@ Each review and each signature creates a new CDSS assessment, while the old one 
 Once a report is signed, the review and the report are final. To try another case, load a fresh study:
 run `load_test_ct` again for another patient or order.
 
+## 7. Donor volumetry: GRWR and remnant (as the radiologist, then the coordinator)
+
+The AI also measures each Couinaud liver segment. For a living donor, the radiologist turns these into the
+graft and remnant volumes, and the CDSS donor check uses them for **GRWR** and **remnant %**.
+
+**Needs:** the AI service restarted with the latest `ai_service/` code (older results have no segment
+volumes: then you type the volumes yourself), and `migrate` run for `ai_analysis` 0003.
+
+1. **Set up a donor (coordinator).** Register or open a patient with category **Living donor**, fill in blood
+   group, weight and height, and add them in the **Donors** tab of a transplant case (recipient with a weight).
+2. **CT and AI (radiologist).** Same as steps 3–4 above, for the donor. A run on a donor is a
+   *donor volumetry* run. Without the AI service:
+   ```
+   venv\Scripts\python manage.py simulate_ai_result <donor MRN> --liver-volume 1500
+   ```
+   (no lesions; right lobe V–VIII is 64% of the liver, left lobe II–IV 31%).
+3. **Review** the AI result (accept, or edit the liver volume).
+4. **Donor volumetry** appears under the reviewed analysis:
+   - a table of the AI volume of each segment I–VIII;
+   - **Confirm volumetry**: choose the graft type. Graft and remnant are pre-filled: the confirmed liver
+     volume split in proportion to the segment volumes (segment I always stays with the donor). Change them
+     if needed; graft + remnant must equal the liver volume within 2%. Click **Confirm volumetry**.
+5. **Check (coordinator or doctor).** Transplant case → **Decision support** tab, or the donor's
+   **Decision support** page: GRWR and Remnant now show pass / borderline / fail instead of indeterminate.
+
+| Do this | Expected |
+|---|---|
+| Donor in a case, no confirmed volumetry | GRWR and Remnant indeterminate, info alert "Missing: confirmed volumetry" |
+| Right lobe of 1500 mL (960 mL graft), recipient 70 kg | GRWR 1.37% **pass**, remnant 36% **pass** |
+| Same graft, recipient 140 kg | GRWR 0.69% **borderline** (0.6–0.8) |
+| Same graft, recipient 170 kg | GRWR 0.56% **fail** |
+| Remnant under 30% of the liver | Remnant **fail** |
+| Change the review (new liver volume) after confirming | split not used until you confirm it again |
+| Scan older than 90 days | not used: "confirmed volumetry from the last 90 days" |
+
 ## Who can do what
 
-- **Radiologist**: runs, reviews and signs, only for patients whose scans they acquired.
+- **Radiologist**: runs, reviews, confirms donor volumetry and signs, only for patients whose scans they acquired.
 - **Hepatologist and surgeon**: read the AI results and the report. They cannot run, review or sign.
 - **Patient and billing**: no access.
 - Every run, review, report change and signature is recorded in the audit log.
@@ -185,4 +220,5 @@ run `load_test_ct` again for another patient or order.
 - The AI outlines are not drawn on the web viewer yet: download the DICOM SEG to see them.
 - HCC_002's CT series holds two scans (arterial and portal phase). The AI uses the first one; the web page
   has no choice of phase yet. The API accepts `acquisition_number`.
-- Donor volumetry (graft and remnant volumes for the donor check) is not built yet.
+- Donor volumetry uses whole Couinaud segments: it does not model the middle hepatic vein or a custom
+  resection plane. Correct the proposed volumes when the surgical plan differs.

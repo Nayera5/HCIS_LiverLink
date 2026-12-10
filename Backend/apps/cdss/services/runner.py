@@ -112,7 +112,8 @@ def run_donor(case_donor_id, trigger, *, now=None):
         donor_result = evaluate_donor(inp, th)
         results = {'DONOR': donor_result, 'MISSING_TEST': evaluate_checklist(checklist)}
         columns = {'grwr_percent': _decimal(donor_result.values['grwr_percent']),
-                   'remnant_percent': _decimal(donor_result.values['remnant_percent'])}
+                   'remnant_percent': _decimal(donor_result.values['remnant_percent']),
+                   'analysis_id': snapshot['volumetry'].get('analysis_id') if inp.volumetry else None}
         return _save(donor, T.DONOR, results, snapshot, columns, recommendations.for_donor(donor_result),
                      trigger, now, case=case_donor.case, case_donor=case_donor)
 

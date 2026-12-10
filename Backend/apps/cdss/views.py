@@ -71,6 +71,13 @@ def assessment_qs():
     return CDSSAssessment.objects.select_related('patient', 'decided_by__user')
 
 
+def visible_assessments(user):
+    patients = visible_patient_ids(user)
+    return assessment_qs().filter(
+        Q(patient__in=patients) | Q(case_donor__case__recipient__in=patients),
+    ).distinct()
+
+
 def current_assessments(patient):
     """Current liver assessment of the patient, plus donor checks where they are donor or recipient."""
     return list(assessment_qs().filter(
@@ -160,7 +167,7 @@ class AssessmentDetailView(APIView):
     permission_classes = [IsAuthenticated, HasCapability('cdss.view')]
 
     def get(self, request, pk):
-        assessment = get_object_or_404(assessment_qs().filter(patient__in=visible_patient_ids(request.user)), pk=pk)
+        assessment = get_object_or_404(visible_assessments(request.user), pk=pk)
         audit(request, A.VIEW, ASSESSMENT, entity_id=assessment.pk, patient=assessment.patient)
         return Response({**AssessmentDetailSerializer(assessment).data, 'disclaimer': DISCLAIMER,
                          'sources': SOURCES})
@@ -175,9 +182,10 @@ class DecisionView(APIView):
         serializer = DecisionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
-            assessment = get_object_or_404(
-                CDSSAssessment.objects.select_for_update().filter(patient__in=visible_patient_ids(request.user)),
-                pk=pk)
+            # Check visibility first, then lock the bare row: PostgreSQL refuses FOR UPDATE together with
+            # DISTINCT or outer joins, which the visibility query uses (SQLite ignores FOR UPDATE).
+            visible = get_object_or_404(visible_assessments(request.user), pk=pk)
+            assessment = CDSSAssessment.objects.select_for_update().get(pk=visible.pk)
             if assessment.decision is not None:
                 return Response({'detail': 'This assessment has already been decided.'},
                                 status=status.HTTP_409_CONFLICT)

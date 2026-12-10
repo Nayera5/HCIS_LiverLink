@@ -78,8 +78,11 @@ def current_assessment_ids(case):
 
 
 def imaging_changed(patient_id):
-    """An AI liver analysis finished or was reviewed, or a radiology report was signed (Milan inputs)."""
-    _schedule('imaging', _run_liver, patient_id, 'imaging')
+    """
+    An AI analysis finished or was reviewed, a radiology report was signed (Milan inputs), or a donor's
+    volumetry was confirmed (GRWR and remnant). Re-runs the liver assessment and the patient's donor checks.
+    """
+    _schedule('imaging', _run_patient, patient_id, 'imaging')
 
 
 def thresholds_changed():

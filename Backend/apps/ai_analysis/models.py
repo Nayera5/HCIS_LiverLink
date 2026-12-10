@@ -10,7 +10,9 @@ Additions to the spec, needed to run and trace a job:
                             for the Milan check
     RadiologyReport (spec 4.22): adds vascular_invasion and extrahepatic_spread (the Milan check needs them),
                             created_at and updated_at
-VolumetryResult (donor graft and remnant) comes in a later step.
+VolumetryResult (spec 4.25): a donor's graft / remnant split, confirmed by a radiologist from a reviewed AI analysis.
+    It exists only once confirmed. Addition: confirmed_at is set on every confirmation (a new confirmation of the
+    same analysis replaces the values; the CDSS keeps the values it used in its snapshot).
 """
 from django.db import models
 from django.db.models import Q
@@ -180,3 +182,53 @@ class RadiologyReport(models.Model):
 
     def __str__(self):
         return f'Radiology report #{self.pk} ({self.status})'
+
+
+# Couinaud segments of each graft type. Segment I (caudate) always stays with the donor.
+GRAFT_SEGMENTS = {
+    'right_lobe': ('V', 'VI', 'VII', 'VIII'),
+    'left_lobe': ('II', 'III', 'IV'),
+    'left_lateral_segment': ('II', 'III'),
+}
+VOLUME_TOLERANCE = 0.02   # graft + remnant may differ from the total by at most 2 % (same as the CDSS check)
+
+
+class VolumetryResult(models.Model):
+    """A donor's confirmed graft / remnant split (spec 4.25), used by the CDSS GRWR and remnant checks."""
+
+    class GraftType(models.TextChoices):
+        RIGHT_LOBE = 'right_lobe', 'Right lobe (V–VIII)'
+        LEFT_LOBE = 'left_lobe', 'Left lobe (II–IV)'
+        LEFT_LATERAL_SEGMENT = 'left_lateral_segment', 'Left lateral segment (II–III)'
+
+    volumetry_id = models.AutoField(primary_key=True)
+    analysis = models.OneToOneField(AIAnalysis, on_delete=models.PROTECT, related_name='volumetry',
+                                    db_column='analysis_id')
+    case_donor = models.ForeignKey('transplant.CaseDonor', on_delete=models.PROTECT,
+                                   related_name='volumetry_results', db_column='case_donor_id')
+    graft_type = models.CharField(max_length=25, choices=GraftType.choices)
+    total_volume_ml = models.DecimalField(max_digits=8, decimal_places=1)
+    graft_volume_ml = models.DecimalField(max_digits=8, decimal_places=1)
+    remnant_volume_ml = models.DecimalField(max_digits=8, decimal_places=1)
+    remnant_percent = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    confirmed_by = models.ForeignKey('accounts.Staff', null=True, blank=True, on_delete=models.PROTECT,
+                                     related_name='confirmed_volumetry', db_column='confirmed_by')
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'ai_volumetry_result'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(graft_type__in=['right_lobe', 'left_lobe', 'left_lateral_segment']),
+                name='ai_volumetry_graft_type_valid'),
+            models.CheckConstraint(
+                condition=Q(total_volume_ml__gt=0, graft_volume_ml__gt=0, remnant_volume_ml__gt=0),
+                name='ai_volumetry_volumes_positive'),
+        ]
+
+    def __str__(self):
+        return f'Volumetry #{self.pk} of analysis #{self.analysis_id}'
+
+    def save(self, *args, **kwargs):
+        self.remnant_percent = round(self.remnant_volume_ml / self.total_volume_ml * 100, 1)
+        super().save(*args, **kwargs)

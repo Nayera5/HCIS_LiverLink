@@ -1,7 +1,8 @@
 """
 Read the database into the engine's input dataclasses, and into a JSON snapshot that is stored with the
 assessment. Only data the rules use is read. Imaging for Milan comes from the newest AI analysis the
-radiologist accepted or edited, and the report of the same study (Phase B). Donor volumetry is not built yet.
+radiologist accepted or edited, and the report of the same study (Phase B). Donor GRWR and remnant use the
+newest volumetry split a radiologist confirmed for that case donor (ai_analysis.VolumetryResult).
 """
 from dataclasses import asdict
 from datetime import date, timedelta
@@ -9,13 +10,13 @@ from datetime import date, timedelta
 from django.db.models import Q
 from django.utils.dateparse import parse_datetime
 
-from apps.ai_analysis.models import AIAnalysis, Lesion, RadiologyReport
+from apps.ai_analysis.models import AIAnalysis, Lesion, RadiologyReport, VolumetryResult
 from apps.labs.models import LabOrder, LabResult, LabTest
 from apps.transplant.models import CaseDonor, ChecklistItem, TransplantCase
 
 from ..engine import units
 from ..engine.registry import default_thresholds
-from ..engine.types import ChecklistEntry, DonorInput, LabValue, LesionInput, MilanInput
+from ..engine.types import ChecklistEntry, DonorInput, LabValue, LesionInput, MilanInput, VolumetryInput
 from ..models import CDSSThreshold
 
 HISTORY_PER_TEST = 12           # results kept per CDSS test in the snapshot (trends, AFP history)
@@ -169,16 +170,52 @@ def collect_liver(patient, now, thresholds, current=None, dialysis=None):
     return inputs, snapshot
 
 
+def collect_volumetry(case_donor, now, thresholds):
+    """
+    The confirmed graft / remnant split of a case donor. Returns (VolumetryInput or None, missing text, snapshot).
+    Not used when its AI analysis was re-reviewed afterwards (rejected, or a new liver volume) or is too old.
+    """
+    volumetry = (VolumetryResult.objects.filter(case_donor=case_donor)
+                 .select_related('analysis__study', 'confirmed_by__user').order_by('-confirmed_at', '-pk').first())
+    if volumetry is None:
+        return None, '', {'available': False, 'note': 'No donor volumetry confirmed by a radiologist yet.'}
+    analysis = volumetry.analysis
+    scan_date = _scan_date(analysis.study)
+    age_days = (now.date() - scan_date).days
+    max_age = thresholds['imaging_max_age_days']
+    missing = ''
+    if (analysis.review_status not in (AIAnalysis.ReviewStatus.ACCEPTED, AIAnalysis.ReviewStatus.EDITED)
+            or analysis.confirmed_liver_volume_ml != volumetry.total_volume_ml):
+        missing = 'confirmed volumetry (the AI review changed after the split was confirmed: confirm it again)'
+    elif age_days > max_age:
+        missing = (f'confirmed volumetry from the last {max_age:g} days '
+                   f'(newest confirmed scan is {age_days} days old)')
+    snapshot = {
+        'available': not missing, 'volumetry_id': volumetry.pk, 'analysis_id': analysis.pk,
+        'study_id': analysis.study_id, 'scan_date': scan_date, 'age_days': age_days,
+        'model_version': analysis.model_version, 'graft_type': volumetry.graft_type,
+        'total_volume_ml': volumetry.total_volume_ml, 'graft_volume_ml': volumetry.graft_volume_ml,
+        'remnant_volume_ml': volumetry.remnant_volume_ml, 'remnant_percent': volumetry.remnant_percent,
+        'confirmed_by': volumetry.confirmed_by.user.get_full_name() if volumetry.confirmed_by else '',
+        'confirmed_at': volumetry.confirmed_at, 'not_used': missing,
+    }
+    if missing:
+        return None, missing, snapshot
+    return (VolumetryInput(float(volumetry.total_volume_ml), float(volumetry.graft_volume_ml),
+                           float(volumetry.remnant_volume_ml), volumetry.graft_type), '', snapshot)
+
+
 def collect_donor(case_donor, now, thresholds):
     """Inputs of a donor_suitability check for one CaseDonor. Returns (DonorInput, checklist, snapshot)."""
     donor, recipient = case_donor.donor, case_donor.case.recipient
+    volumetry, volumetry_missing, volumetry_snapshot = collect_volumetry(case_donor, now, thresholds)
     inp = DonorInput(
         donor_age=donor.age_on(now.date()) if donor.date_of_birth else None,
         donor_weight_kg=float(donor.weight_kg) if donor.weight_kg else None,
         donor_height_cm=float(donor.height_cm) if donor.height_cm else None,
         donor_blood_group=donor.blood_group, recipient_blood_group=recipient.blood_group,
         recipient_weight_kg=float(recipient.weight_kg) if recipient.weight_kg else None,
-        volumetry=None, imaging_available=False,
+        volumetry=volumetry, imaging_available=True, volumetry_missing=volumetry_missing,
     )
     checklist = pending_checklist(donor)
     snapshot = {
@@ -189,9 +226,8 @@ def collect_donor(case_donor, now, thresholds):
                       'blood_group': recipient.blood_group},
         'case': {'id': case_donor.case_id, 'status': case_donor.case.status},
         'case_donor': {'id': case_donor.pk, 'status': case_donor.status},
-        'volumetry': None,
+        'volumetry': volumetry_snapshot,
         'checklist': [asdict(e) for e in checklist] if checklist is not None else None,
-        'imaging': {'available': False, 'note': 'Imaging module not available yet (Phase B).'},
         'thresholds': thresholds,
     }
     return inp, checklist, snapshot
