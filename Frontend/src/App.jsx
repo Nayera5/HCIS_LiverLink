@@ -1,5 +1,5 @@
 import { Suspense, lazy } from 'react'
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import AuthProvider from './auth/AuthProvider'
 import { PublicOnly, RequireAuth, RequireCapability } from './auth/guards'
 import AppShell from './components/layout/AppShell'
@@ -74,7 +74,27 @@ function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-        <Routes>
+        <AppRoutes />
+      </AuthProvider>
+    </BrowserRouter>
+  )
+}
+
+function AppRoutes() {
+  const location = useLocation()
+  const backgroundLocation = location.state?.backgroundLocation
+  const viewerPage = (
+    <ViewerErrorBoundary>
+      <Suspense fallback={<ViewerLoading />}>
+        <DicomStudyViewerPage />
+      </Suspense>
+    </ViewerErrorBoundary>
+  )
+
+  return (
+    <>
+      <div aria-hidden={Boolean(backgroundLocation)} inert={Boolean(backgroundLocation)}>
+        <Routes location={backgroundLocation || location}>
           <Route path="/login" element={<LoginRoute />} />
           <Route element={<PublicOnly />}>
             <Route path="/register" element={<RegisterPage />} />
@@ -84,15 +104,9 @@ function App() {
 
           <Route element={<RequireAuth />}>
             {/* DICOM viewer: a full-screen workspace of its own, outside the app shell (no sidebar / top bar).
-                Same sign-in, session and inactivity handling (AuthProvider) and the same imaging.view check. */}
+                Same-tab navigation keeps the previous route mounted beneath it. */}
             <Route element={<RequireCapability capability="imaging.view" />}>
-              <Route path="imaging/studies/:studyId/viewer" element={(
-                <ViewerErrorBoundary>
-                  <Suspense fallback={<ViewerLoading />}>
-                    <DicomStudyViewerPage />
-                  </Suspense>
-                </ViewerErrorBoundary>
-              )} />
+              <Route path="imaging/studies/:studyId/viewer" element={viewerPage} />
             </Route>
 
             <Route element={<AppShell />}>
@@ -238,8 +252,17 @@ function App() {
             </Route>
           </Route>
         </Routes>
-      </AuthProvider>
-    </BrowserRouter>
+      </div>
+      {backgroundLocation && (
+        <Routes>
+          <Route element={<RequireAuth />}>
+            <Route element={<RequireCapability capability="imaging.view" />}>
+              <Route path="imaging/studies/:studyId/viewer" element={viewerPage} />
+            </Route>
+          </Route>
+        </Routes>
+      )}
+    </>
   )
 }
 

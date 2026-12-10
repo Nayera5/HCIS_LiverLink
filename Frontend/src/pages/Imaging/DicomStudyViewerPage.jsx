@@ -71,7 +71,10 @@ export default function DicomStudyViewerPage() {
   return (
     <div className="dv-app">
       <header className="dv-header">
-        <button type="button" className="dv-back" onClick={() => navigate(backTarget(study, location.state))}>
+        <button type="button" className="dv-back" onClick={() => {
+          if (location.state?.backgroundLocation) navigate(-1)
+          else navigate(backTarget(study, location.state))
+        }}>
           <BackIcon size={16} /> Back to LiverLink
         </button>
         <div className="dv-brand" aria-hidden="true">

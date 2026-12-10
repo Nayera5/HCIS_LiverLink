@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getMe, logout as logoutRequest } from '../api/auth'
 import { setSessionExpiredHandler } from '../api/http'
 import { AuthContext } from './authContext'
+import { SESSION_ENDED_EVENT } from './sessionEvents'
 import { clearTokens, getAccessToken, getRefreshToken, saveTokens } from './tokenStorage'
 import { useIdleTimeout } from './useIdleTimeout'
 
@@ -13,6 +14,7 @@ export default function AuthProvider({ children }) {
   const [signOutReason, setSignOutReason] = useState(null)
 
   const endSession = useCallback((reason) => {
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(SESSION_ENDED_EVENT))
     clearTokens()
     setUser(null)
     setStatus('anonymous')

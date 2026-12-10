@@ -203,10 +203,7 @@ export default function DicomWorkstation({ series, study = null, show3d = true, 
         const imageIds = volumeInstances(series).map((item) => imageIdFor(item.file_url))
         setPhase({ state: 'loading', error: '' })
         const volume = await volumeLoader.createAndCacheVolume(volumeId, { imageIds })
-        if (cancelled) {
-          cache.removeVolumeLoadObject(volumeId)
-          return
-        }
+        if (cancelled) return
         volume.load()
         await setVolumesForViewports(engine, [{ volumeId }], ids2d)
         if (cancelled) return
@@ -227,9 +224,6 @@ export default function DicomWorkstation({ series, study = null, show3d = true, 
       engine?.destroy()
       engineRef.current = null
       toolGroupRef.current = null
-      try {
-        cache.removeVolumeLoadObject(volumeId) // free the volume's memory when leaving this series
-      } catch { /* never cached */ }
     }
   }, [engineId, toolGroupId, toolGroup3dId, viewportId, volumeId, series])
 
