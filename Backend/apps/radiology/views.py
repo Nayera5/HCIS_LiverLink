@@ -41,6 +41,7 @@ from apps.billing.models import Invoice, InvoiceItem
 from apps.notifications import events
 from apps.scheduling.models import Appointment
 
+from . import series as dicom_series
 from . import services
 from .models import IMAGING_ROOM_NAMES, ImagingOrder, ImagingSlot
 from .models import DicomInstance, DicomStudy
@@ -430,6 +431,7 @@ def study_rows(studies):
             "study_description": study.study_description,
             "study_date": study.study_date,
             "modality": study.modality,
+            "imaging_order": study.imaging_order_id,
             "orthanc_study_id": study.orthanc_study_id,
             "created_at": study.created_at,
             "instances": instances,
@@ -438,7 +440,9 @@ def study_rows(studies):
 
 
 class DicomStudyListView(APIView):
-    """GET /api/radiology/patients/<patient_id>/dicom-studies/"""
+    """GET /api/radiology/patients/<patient_id>/dicom-studies/[?imaging_order=<id>]
+
+    With imaging_order, only the studies linked to that order are listed."""
 
     permission_classes = [IsAuthenticated]
 
@@ -455,7 +459,15 @@ class DicomStudyListView(APIView):
         else:
             raise PermissionDenied("You cannot access this patient's imaging studies.")
 
-        return Response(study_rows(DicomStudy.objects.filter(patient=patient)))
+        studies = DicomStudy.objects.filter(patient=patient)
+        order_id = request.query_params.get("imaging_order")
+        if order_id not in (None, ""):
+            try:
+                order_id = int(order_id)
+            except ValueError:
+                raise ValidationError({"imaging_order": "Must be an imaging order id."})
+            studies = studies.filter(imaging_order_id=order_id)
+        return Response(study_rows(studies))
 
 
 class UnassignedDicomStudyListView(APIView):
@@ -727,6 +739,153 @@ def read_dicom_instance(instance):
     finally:
         if instance.file.closed is False:
             instance.file.close()
+
+
+def dicom_study_for_request(request, study_id):
+    """The study, if the caller may see its images: the same rules as dicom_instance_for_request."""
+    study = get_object_or_404(DicomStudy.objects.select_related("patient"), pk=study_id)
+    patient = study.patient
+    if patient is None:  # unassigned upload: only the radiologist who uploaded it
+        if study.uploaded_by_id == request.user.pk:
+            return study
+        raise PermissionDenied("This DICOM study is not linked to a patient.")
+    staff = get_staff_profile(request.user)
+    if staff is not None and staff.job_title == "radiologist":
+        if radiologist_may_access_patient(request.user, patient):
+            return study
+        raise PermissionDenied("You cannot access DICOM images outside the scans you acquired.")
+    if has_capability(request.user, "imaging.view"):
+        return study
+    if has_capability(request.user, "self.imaging_orders") and patient.user_id == request.user.pk:
+        return study
+    raise PermissionDenied("You cannot access this patient's DICOM images.")
+
+
+def file_available(instance):
+    return bool(instance.file) and instance.file.storage.exists(instance.file.name)
+
+
+def series_header(instances):
+    """Modality, SeriesNumber, NumberOfFrames and ImageType from the header of the series' first readable file.
+
+    Only the header is read (stop_before_pixels); None when no file can be read."""
+    from pydicom import dcmread
+    from pydicom.multival import MultiValue
+
+    for item in instances:
+        if not file_available(item):
+            continue
+        try:
+            with item.file.open("rb") as handle:
+                ds = dcmread(handle, stop_before_pixels=True)
+        except Exception:
+            continue
+        image_type = ds.get("ImageType") or []
+        image_type = [str(v) for v in image_type] if isinstance(image_type, (list, MultiValue)) else [str(image_type)]
+        return {
+            "modality": str(ds.get("Modality", "") or ""),
+            "series_number": dicom_series.parse_int(ds.get("SeriesNumber")),
+            "number_of_frames": dicom_series.parse_int(ds.get("NumberOfFrames")) or 1,
+            "image_type": image_type,
+        }
+    return None
+
+
+def series_row(series_uid, items):
+    """One series of a study for the viewer: metadata, support status, warnings and its ordered slices."""
+    order = dicom_series.order_slices(items)
+    ordered = order["instances"]
+    header = series_header(ordered)
+    available = {item.instance_id: file_available(item) for item in items}
+
+    problems = []
+    for syntax in sorted({item.transfer_syntax_uid for item in items}):
+        problem = dicom_series.transfer_syntax_problem(syntax)
+        if problem:
+            problems.append(problem)
+    frames = header["number_of_frames"] if header else 1
+    if frames > 1:
+        problems.append(f"Multi-frame images ({frames} frames in one file) are not supported by the viewer yet.")
+    missing = sum(not ok for ok in available.values())
+    if missing == len(items):
+        problems.append("No image file of this series is available in storage.")
+
+    warnings = list(order["warnings"])
+    if missing and missing < len(items):
+        warnings.append(f"{missing} of {len(items)} image file(s) are missing from storage.")
+    if header and "LOCALIZER" in (value.upper() for value in header["image_type"]):
+        warnings.append("Localizer (scout) series.")
+    if len({(item.rows, item.columns) for item in items}) > 1:
+        warnings.append("The slices do not all have the same size.")
+
+    positions = order["positions"] or [None] * len(ordered)
+    spacing, normal = order["spacing_mm"], order["normal"]
+    volume = dicom_series.volume_eligibility(
+        order, modality=header["modality"] if header else "", supported=not problems,
+        unsupported_reason=" ".join(problems), available=available)
+    return {
+        "series_instance_uid": series_uid,
+        "series_description": next((item.series_description for item in items if item.series_description), ""),
+        "series_number": header["series_number"] if header else None,
+        "modality": header["modality"] if header else "",
+        "image_count": len(items),
+        "number_of_frames": frames,
+        "transfer_syntax_uids": sorted({item.transfer_syntax_uid for item in items if item.transfer_syntax_uid}),
+        "ordering": order["ordering"],
+        "slice_spacing_mm": round(spacing, 4) if spacing is not None else None,
+        "slice_normal": [round(c, 6) for c in normal] if normal else None,
+        "supported": not problems,
+        "unsupported_reason": " ".join(problems),
+        "warnings": warnings,
+        # MPR: whether this series alone can be built into a volume, and why not (see series.volume_eligibility)
+        "volume": volume,
+        "instances": [
+            {
+                "instance_id": item.instance_id,
+                "sop_instance_uid": item.sop_instance_uid,
+                "instance_number": item.instance_number,
+                "rows": item.rows,
+                "columns": item.columns,
+                "position_mm": round(position, 4) if position is not None else None,
+                "file_available": available[item.instance_id],
+                "file_url": f"/api/radiology/dicom-instances/{item.instance_id}/download/",
+            }
+            for item, position in zip(ordered, positions)
+        ],
+    }
+
+
+class DicomStudyDetailView(APIView):
+    """GET /api/radiology/dicom-studies/<study_id>/: the study with its series and their ordered slices.
+
+    Series are grouped by SeriesInstanceUID and listed by SeriesNumber, then description. Slice order and its
+    fallbacks are described in series.py. `file_url` is the authenticated download of the original DICOM file.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, study_id):
+        study = dicom_study_for_request(request, study_id)
+        groups = {}
+        for item in study.instances.all():
+            groups.setdefault(item.series_instance_uid, []).append(item)
+        rows = [series_row(uid, items) for uid, items in groups.items()]
+        rows.sort(key=lambda s: (s["series_number"] is None, s["series_number"] or 0,
+                                 s["series_description"].lower(), s["series_instance_uid"]))
+        patient = study.patient
+        return Response({
+            "study": {
+                "study_id": study.study_id,
+                "study_instance_uid": study.study_instance_uid,
+                "study_description": study.study_description,
+                "study_date": study.study_date,
+                "modality": study.modality,
+                "imaging_order": study.imaging_order_id,
+                "created_at": study.created_at,
+                "patient": {"id": patient.pk, "full_name": patient.full_name, "mrn": patient.mrn} if patient else None,
+            },
+            "series": rows,
+        })
 
 
 def enhancement_options(params):

@@ -18,7 +18,7 @@ import { formatDateTime } from '../../utils/format'
 import { APPOINTMENT_STATUS, formatWhen } from '../Appointments/appointmentRules'
 import { ImagingStatusBadge, ScanSlotPicker } from './imagingParts'
 import AiAnalysisPanel from './AiAnalysisPanel'
-import DicomViewerPanel from './DicomViewerPanel'
+import DicomStudiesPanel from './DicomStudiesPanel'
 import { BOOKING_STATE, imagingActions } from './imagingRules'
 import '../Patients/Patients.css'
 import './Imaging.css'
@@ -195,7 +195,7 @@ export default function ImagingOrderDetailPage() {
         </div>
         {order.status === 'acquired' && (
           <>
-            <DicomViewerPanel patientId={order.patient} imagingOrderId={order.imaging_order_id}
+            <DicomStudiesPanel patientId={order.patient} imagingOrderId={order.imaging_order_id}
               onUploaded={() => setUploads((n) => n + 1)} />
             <AiAnalysisPanel patientId={order.patient} refreshKey={uploads} />
           </>

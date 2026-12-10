@@ -28,6 +28,34 @@ function refreshAccessToken() {
   return refreshing
 }
 
+/** True when the JWT expires within `marginSeconds` (or cannot be read). */
+function expiresSoon(token, marginSeconds) {
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    const { exp } = JSON.parse(atob(part.padEnd(part.length + ((4 - (part.length % 4)) % 4), '=')))
+    return !exp || exp * 1000 - Date.now() < marginSeconds * 1000
+  } catch {
+    return true
+  }
+}
+
+/**
+ * A valid access token for requests that do not go through authRequest (e.g. the DICOM viewer's
+ * image loader, which sends its own XHRs). Refreshes the token first when it expires within
+ * `marginSeconds`; an unrecoverable session signs the user out like authRequest does.
+ */
+export async function getFreshAccessToken(marginSeconds = 30) {
+  const access = getAccessToken()
+  if (access && !expiresSoon(access, marginSeconds)) return access
+  try {
+    return await refreshAccessToken()
+  } catch {
+    clearTokens()
+    sessionExpiredHandler('expired')
+    throw new ApiError('Your session has expired. Sign in again.', { status: 401 })
+  }
+}
+
 export async function authRequest(path, options = {}) {
   const send = (token) =>
     apiRequest(path, { ...options, headers: { ...options.headers, Authorization: `Bearer ${token}` } })

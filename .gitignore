@@ -80,3 +80,6 @@ decisions.md
 
 # AI service: job folders (CT scans and masks)
 ai_service/data/
+
+# Public test DICOM datasets (e.g. TCIA HCC-TACE-Seg downloads): never commit
+hcc_tace_seg/

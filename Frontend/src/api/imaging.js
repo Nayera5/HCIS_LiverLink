@@ -1,4 +1,5 @@
 // Imaging orders and scan bookings API (backend: apps/radiology). Permissions are enforced server-side.
+import { API_URL } from './client'
 import { authFetch, authRequest, toQuery } from './http'
 
 const post = (path, body = {}) => authRequest(`/radiology/${path}`, { method: 'POST', body })
@@ -67,9 +68,25 @@ export function deleteScanSlot(id) {
 }
 
 // --- DICOM studies (backend-mediated, credentials never reach the browser) ----------------
-export function listDicomStudies(patientId) {
+// imagingOrderId: only the studies linked to that order.
+export function listDicomStudies(patientId, { imagingOrderId = null } = {}) {
   if (patientId == null) return authRequest('/radiology/dicom-studies/unassigned/')
-  return authRequest(`/radiology/patients/${patientId}/dicom-studies/`)
+  const query = imagingOrderId ? `?imaging_order=${encodeURIComponent(imagingOrderId)}` : ''
+  return authRequest(`/radiology/patients/${patientId}/dicom-studies/${query}`)
+}
+
+/**
+ * One study for the viewer: { study: {..., patient}, series: [{ series_instance_uid, series_description,
+ * modality, image_count, ordering, supported, unsupported_reason, warnings, instances: [{ instance_id,
+ * position_mm, file_available, file_url }] }] }. Slices are already in spatial order (see the backend).
+ */
+export function getDicomStudy(studyId) {
+  return authRequest(`/radiology/dicom-studies/${studyId}/`)
+}
+
+/** Absolute URL of a backend path such as "/api/radiology/dicom-instances/5/download/". */
+export function backendUrl(path) {
+  return new URL(path, `${API_URL}/`).href
 }
 
 // relinkPatient: accept a file whose DICOM Patient ID is someone else's; the server
