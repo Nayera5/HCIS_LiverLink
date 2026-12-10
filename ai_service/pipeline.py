@@ -42,6 +42,8 @@ class PipelineError(Exception):
 @functools.cache
 def device():
     import torch
+    print('AI Python:', sys.executable, flush=True)
+    print('Torch module:', torch.__file__, flush=True)
     return 'gpu' if torch.cuda.is_available() else 'cpu'
 
 
@@ -358,3 +360,5 @@ def analyse(job_dir, input_path, series_uid=None, acquisition_number=None, inclu
         'warnings': warnings,
         'timings_s': timings,
     }
+
+

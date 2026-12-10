@@ -341,15 +341,15 @@ class ReportAndCdssTests(AIAnalysisBase):
         self.assertEqual(self.current().milan_status, 'indeterminate')
         self.assertIsNone(self.current().analysis_id)
 
-    def test_old_imaging_is_not_used(self):
-        self.study.study_date = '20200101'
+    def test_old_imaging_is_used(self):
+        self.study.study_date = '19970101'
         self.study.save()
         analysis = self.completed_analysis()
         self.review(analysis, decision='accepted', classifications=self.classify(analysis, 'LR-5', 'LR-3'))
         self.write_report()
         self.sign()
-        self.assertEqual(self.current().milan_status, 'indeterminate')
-        self.assertIn('confirmed imaging from the last 90 days', self.current().results['MILAN']['missing'][0])
+        self.assertEqual(self.current().milan_status, 'within')
+        self.assertEqual(self.current().results['MILAN']['missing'], [])
 
     def test_report_rules(self):
         analysis = self.completed_analysis()

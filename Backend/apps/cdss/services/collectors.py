@@ -109,13 +109,10 @@ def collect_imaging(patient, now, thresholds):
                            lesion.counts_as_hcc, lesion.couinaud_segment)
                for lesion in analysis.lesions.exclude(review_status=Lesion.ReviewStatus.REJECTED)]
     scan_date = _scan_date(analysis.study)
-    age_days = (now.date() - scan_date).days
-    max_age = thresholds['imaging_max_age_days']
-    stale = (f'confirmed imaging from the last {max_age:g} days (newest reviewed scan is {age_days} days old)'
-             if age_days > max_age else '')
+    age_days = (now.date() - scan_date).days  # shown only: imaging of any age is used
     milan = MilanInput(True, signed, (report.vascular_invasion or None) if signed else None,
                        (report.extrahepatic_spread or None) if signed else None, lesions,
-                       stale=stale, awaiting_review=awaiting)
+                       awaiting_review=awaiting)
     snapshot = {
         'available': True, 'analysis_id': analysis.pk, 'study_id': analysis.study_id,
         'study_description': analysis.study.study_description, 'scan_date': scan_date, 'age_days': age_days,
@@ -181,15 +178,11 @@ def collect_volumetry(case_donor, now, thresholds):
         return None, '', {'available': False, 'note': 'No donor volumetry confirmed by a radiologist yet.'}
     analysis = volumetry.analysis
     scan_date = _scan_date(analysis.study)
-    age_days = (now.date() - scan_date).days
-    max_age = thresholds['imaging_max_age_days']
+    age_days = (now.date() - scan_date).days  # shown only: imaging of any age is used
     missing = ''
     if (analysis.review_status not in (AIAnalysis.ReviewStatus.ACCEPTED, AIAnalysis.ReviewStatus.EDITED)
             or analysis.confirmed_liver_volume_ml != volumetry.total_volume_ml):
         missing = 'confirmed volumetry (the AI review changed after the split was confirmed: confirm it again)'
-    elif age_days > max_age:
-        missing = (f'confirmed volumetry from the last {max_age:g} days '
-                   f'(newest confirmed scan is {age_days} days old)')
     snapshot = {
         'available': not missing, 'volumetry_id': volumetry.pk, 'analysis_id': analysis.pk,
         'study_id': analysis.study_id, 'scan_date': scan_date, 'age_days': age_days,
