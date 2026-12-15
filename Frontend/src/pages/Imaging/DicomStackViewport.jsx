@@ -71,8 +71,12 @@ function loadErrorMessage(error) {
 // `toolbarStart`: controls the page puts at the start of the tool bar (the sidebar toggle).
 // `active`: this viewer is the one on screen (false while MPR / Volume rendering is shown instead).
 // `ai` (from useAiSegmentation), `aiVisible` and `onToggleAi`: the AI segmentation overlay, shared with MPR mode.
+// Comparison mode: `compact` hides the right-hand panel (two viewers side by side); `onSliceChange(delta)` reports a
+// slice change made in this viewer, and `scrollRequest` ({ id, delta }, a new id per request) moves this viewer by
+// `delta` slices without reporting it back (linked scrolling).
 export default function DicomStackViewport({
   series, study = null, toolbarStart = null, active = true, ai = null, aiVisible = true, onToggleAi = () => {},
+  compact = false, onSliceChange = null, scrollRequest = null,
 }) {
   const uid = useId().replace(/:/g, '')
   const engineId = `liverlink-engine-${uid}`
@@ -82,6 +86,13 @@ export default function DicomStackViewport({
   const viewportRef = useRef(null)
   const toolGroupRef = useRef(null)
   const defaultVoiRef = useRef(null)
+  // Linked scrolling: the last slice index seen, the index a scroll request is moving to (not reported back), the
+  // last request handled, and the latest onSliceChange (read from the viewport event handler).
+  const shownIndexRef = useRef(0)
+  const requestedIndexRef = useRef(null)
+  const handledRequestRef = useRef(null)
+  const onSliceChangeRef = useRef(onSliceChange)
+  useEffect(() => { onSliceChangeRef.current = onSliceChange }, [onSliceChange])
 
   const [engineState, setEngineState] = useState({ ready: false, error: '' })
   const [loading, setLoading] = useState(true)
@@ -163,7 +174,14 @@ export default function DicomStackViewport({
   useEffect(() => {
     const element = elementRef.current
     if (!engineState.ready || !element) return undefined
-    const onNewImage = () => setIndex(viewportRef.current?.getCurrentImageIdIndex() ?? 0)
+    const onNewImage = () => {
+      const next = viewportRef.current?.getCurrentImageIdIndex() ?? 0
+      const previous = shownIndexRef.current
+      shownIndexRef.current = next
+      setIndex(next)
+      if (requestedIndexRef.current === next) requestedIndexRef.current = null // moved by the other viewer
+      else if (next !== previous) onSliceChangeRef.current?.(next - previous)
+    }
     const onLoadError = (event) => {
       const failed = event.detail?.imageId
       if (failed && viewportRef.current?.getImageIds().includes(failed)) setSliceError(loadErrorMessage(event.detail?.error))
@@ -304,6 +322,23 @@ export default function DicomStackViewport({
     setIndex(target)
     viewport.setImageIdIndex(target).catch((error) => setSliceError(loadErrorMessage(error)))
   }
+
+  // --- Linked scrolling (comparison mode): the other viewer moved by `delta` slices; follow it, clamped to this
+  // series. The target index (not the shown one) is the start, so quick successive requests add up.
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!scrollRequest || handledRequestRef.current === scrollRequest.id) return
+    handledRequestRef.current = scrollRequest.id
+    if (!viewport || loading || !count) return
+    const from = viewport.getTargetImageIdIndex?.() ?? viewport.getCurrentImageIdIndex()
+    const target = Math.max(0, Math.min(count - 1, from + scrollRequest.delta))
+    if (target === from) return
+    requestedIndexRef.current = target
+    viewport.setImageIdIndex(target).catch((error) => {
+      requestedIndexRef.current = null
+      setSliceError(loadErrorMessage(error))
+    })
+  }, [scrollRequest, loading, count])
 
   const setWindow = (next) => withViewport((viewport) => {
     viewport.setProperties({ voiRange: voiFromWindow(next) })
@@ -453,7 +488,7 @@ export default function DicomStackViewport({
         </div>
       </div>
 
-      <div className="dv-stage-row">
+      <div className={`dv-stage-row${compact ? ' is-panel-closed' : ''}`}>
         <div className="dv-stage">
           <div ref={elementRef} className="dv-element" tabIndex={0} onKeyDown={onKeyDown}
             onContextMenu={(event) => event.preventDefault()}
@@ -493,6 +528,7 @@ export default function DicomStackViewport({
           {sliceError && <div className="dv-toast" role="alert">{sliceError}</div>}
         </div>
 
+        {!compact && (
         <aside className="dv-panel dv-panel--right" aria-label="Image adjustments">
           <PanelTabs ai={ai ? <AiSegmentationSection ai={ai} visible={aiVisible} onToggle={onToggleAi} />
             : <p className="dv-note dv-section">No AI segmentation for this series.</p>} image={<>
@@ -574,6 +610,7 @@ export default function DicomStackViewport({
           </section>
           </>} />
         </aside>
+        )}
       </div>
 
       <div className="dv-slicebar" aria-label="Slice navigation">
