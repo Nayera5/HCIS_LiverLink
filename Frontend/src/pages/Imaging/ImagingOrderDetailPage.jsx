@@ -197,7 +197,7 @@ export default function ImagingOrderDetailPage() {
           <>
             <DicomStudiesPanel patientId={order.patient} imagingOrderId={order.imaging_order_id}
               onUploaded={() => setUploads((n) => n + 1)} />
-            <AiAnalysisPanel patientId={order.patient} refreshKey={uploads} />
+            <AiAnalysisPanel patientId={order.patient} imagingOrderId={order.imaging_order_id} refreshKey={uploads} />
           </>
         )}
       </div>

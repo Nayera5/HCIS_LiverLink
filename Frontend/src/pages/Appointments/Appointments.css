@@ -16,6 +16,20 @@
   gap: 8px;
 }
 
+.appt-filters {
+  margin-bottom: 12px;
+}
+
+.filter-bar--appointments {
+  grid-template-columns: minmax(240px, 2fr) repeat(2, minmax(160px, 1fr)) auto;
+}
+
+@media (max-width: 720px) {
+  .filter-bar--appointments {
+    grid-template-columns: 1fr;
+  }
+}
+
 .appt-toolbar__doctor {
   min-width: 240px;
   margin-left: auto;

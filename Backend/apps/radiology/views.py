@@ -170,6 +170,12 @@ class ImagingOrderListCreateView(generics.ListCreateAPIView):
         if params.get("booking") in ("none", "pending"):
             booked = Exists(services.slot_bookings(imaging_order=OuterRef("pk")))
             qs = qs.filter(booked if params["booking"] == "pending" else ~booked, status=S.ORDERED)
+        staff = get_staff_profile(self.request.user)
+        if staff is not None and staff.job_title == "radiologist" and params.get("booking") != "none":
+            # Radiologists see only orders assigned to them: acquired by them or booked into their slots.
+            qs = qs.filter(
+                Q(acquired_by=staff) | Q(appointments__imaging_slot__created_by=staff)
+            ).distinct()
         return qs
 
     def create(self, request, *args, **kwargs):

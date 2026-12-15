@@ -97,26 +97,22 @@ export default function TransplantCasesPage() {
             <th>MRN</th>
             <th>Status</th>
             <th>Donors</th>
-            <th>Checklist</th>
             <th>Referral Date</th>
             <th>Coordinator</th>
+            <th><span className="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
           {cases.map((c) => (
             <tr key={c.id}>
-              <td><Link to={`/transplant/cases/${c.id}`}>#{c.id}</Link></td>
+              <td className="cell-primary">#{c.id}</td>
               <td>{c.recipient_name}</td>
               <td>{c.recipient_mrn}</td>
               <td><Badge variant={STATUS_COLORS[c.status]}>{STATUS_LABELS[c.status]}</Badge></td>
               <td>{c.donor_count}</td>
-              <td>
-                {c.checklist_progress?.total > 0
-                  ? `${c.checklist_progress.done}/${c.checklist_progress.total} (${c.checklist_progress.percent}%)`
-                  : '—'}
-              </td>
               <td>{c.referral_date}</td>
               <td>{c.coordinator_name || '—'}</td>
+              <td className="cell-actions"><Link to={`/transplant/cases/${c.id}`}>Open case</Link></td>
             </tr>
           ))}
           {!loading && cases.length === 0 && (

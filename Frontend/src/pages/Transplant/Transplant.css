@@ -172,7 +172,8 @@
   border: 1px solid var(--color-border-strong, #d3dbe3);
   cursor: pointer;
   background: var(--color-surface, #fff);
-  color: var(--color-text-strong, #0f2a3b);
+  color: var(--color-primary, #11707b);
+  box-shadow: 0 1px 2px rgba(15, 42, 59, 0.06);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -183,8 +184,18 @@
 }
 .transplant-page .btn:hover,
 .followup-page .btn:hover {
-  background: var(--color-surface-muted, #f1f5f8);
-  border-color: var(--color-border-hover, #aebbc7);
+  background: var(--color-primary-soft, #e8f3f4);
+  border-color: var(--color-primary, #11707b);
+}
+.transplant-page .btn:focus-visible,
+.followup-page .btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--color-focus-ring, rgba(17, 112, 123, 0.22));
+}
+.transplant-page .btn:disabled,
+.followup-page .btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .transplant-page .btn-primary,
 .followup-page .btn-primary {

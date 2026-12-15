@@ -20,7 +20,8 @@ from ..engine.types import ChecklistEntry, DonorInput, LabValue, LesionInput, Mi
 from ..models import CDSSThreshold
 
 HISTORY_PER_TEST = 12           # results kept per CDSS test in the snapshot (trends, AFP history)
-DIALYSIS_VALID_DAYS = 7         # a clinician-entered dialysis status is reused for this long
+DATASET_DATE_DAYS = 5 * 365
+DIALYSIS_VALID_DAYS = 7        # a clinician-entered dialysis status is reused for this long
 WORKUP_STAGES = ('referred', 'under_evaluation')   # same stages as notifications.tasks.CHECKLIST_STAGES
 CLOSED_CASE_STATUSES = ('closed', 'rejected')
 CDSS_CODES = (units.BILI_T, units.INR, units.CREAT, units.NA, units.ALB, units.AFP, units.ALT, units.AST)
@@ -79,11 +80,13 @@ def dialysis_entry(current, override, now):
 
 
 def _scan_date(study):
-    """Study date from the DICOM header (YYYYMMDD), else the upload date."""
+    """Study date from the DICOM header (YYYYMMDD), else the upload date (also when the header date is a dataset date)."""
+    uploaded = study.created_at.date()
     try:
-        return date(int(study.study_date[:4]), int(study.study_date[4:6]), int(study.study_date[6:8]))
+        scanned = date(int(study.study_date[:4]), int(study.study_date[4:6]), int(study.study_date[6:8]))
     except (TypeError, ValueError):
-        return study.created_at.date()
+        return uploaded
+    return uploaded if (uploaded - scanned).days > DATASET_DATE_DAYS else scanned
 
 
 def collect_imaging(patient, now, thresholds):

@@ -21,6 +21,7 @@ from django.utils.dateparse import parse_date
 from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
 from apps.accounts.audit import audit
@@ -113,10 +114,18 @@ class DoctorScheduleViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
         return Response({"staff": staff.pk, "date": day, "slots": slots})
 
 
+class AppointmentPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
 class AppointmentViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin,
                          viewsets.GenericViewSet):
     """
-    /api/scheduling/appointments/?staff=&patient=&status=&appointment_type=&date_from=&date_to=
+    /api/scheduling/appointments/?staff=&patient=&status=&appointment_type=&date_from=&date_to=&search=&page=
+    search: part of the patient's name or MRN. With `page`, the list is paginated ({count, next, results});
+    without it, the whole (date-limited) list is returned as before (calendar and portal views).
     Day view: date_from = date_to = the day. Week view: date_from = first day, date_to = last day.
     Patients and donors only see and manage their own appointments.
     """
@@ -147,7 +156,18 @@ class AppointmentViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
             qs = qs.filter(start_time__date__gte=date_from)
         if date_to:
             qs = qs.filter(start_time__date__lte=date_to)
+        search = params.get("search", "").strip()[:100]
+        for word in search.split():
+            qs = qs.filter(Q(patient__first_name__icontains=word) | Q(patient__last_name__icontains=word)
+                           | Q(patient__mrn__icontains=word))
         return qs
+
+    @property
+    def paginator(self):
+        """Paginated only when the client asks for a page."""
+        if not hasattr(self, "_paginator"):
+            self._paginator = AppointmentPagination() if "page" in self.request.query_params else None
+        return self._paginator
 
     # --- helpers ---------------------------------------------------------
     def log(self, action, appointment):

@@ -25,6 +25,7 @@ import { fetchDicomInfo, fetchDicomPreview } from '../../api/imaging'
 import { addAiOverlay, removeAiOverlay, setAiOverlayVisible } from '../../viewer/aiOverlay'
 import { imageIdFor, initCornerstone } from '../../viewer/cornerstone'
 import AiSegmentationSection from './AiSegmentationSection'
+import PanelTabs from './PanelTabs'
 import { InvertIcon, PanIcon, ResetIcon, WindowLevelIcon, ZoomIcon, ZoomInIcon, ZoomOutIcon } from '../../viewer/icons'
 import { ANNOTATION_TOOLS, annotationToolName, deleteAnnotations, navigateToAnnotation } from '../../viewer/annotations'
 import {
@@ -691,6 +692,10 @@ export default function DicomWorkstation({
 
         {panelOpen && (
           <aside className="dv-panel dv-panel--right" aria-label="Image adjustments">
+            <PanelTabs ai={ai ? (
+              <AiSegmentationSection ai={aiShown} visible={aiVisible} onToggle={onToggleAi}
+                note="Shown on the axial, sagittal and coronal views." />
+            ) : <p className="dv-note dv-section">No AI segmentation for this series.</p>} image={<>
             <section className="dv-section">
               <h3 className="dv-section__title">Window / Level · {wlTarget === 'all' ? 'all 2D views' : `${target.label} view`}</h3>
               <label className="dv-field">
@@ -776,11 +781,6 @@ export default function DicomWorkstation({
               )}
             </section>
 
-            {ai && (
-              <AiSegmentationSection ai={aiShown} visible={aiVisible} onToggle={onToggleAi}
-                note="Shown on the axial, sagittal and coronal views." />
-            )}
-
             <section className="dv-section">
               <h3 className="dv-section__title">Volume</h3>
               <p className="dv-note">
@@ -798,6 +798,7 @@ export default function DicomWorkstation({
                 maximize it; drag the dividers to resize.
               </p>
             </section> */}
+            </>} />
           </aside>
         )}
       </div>

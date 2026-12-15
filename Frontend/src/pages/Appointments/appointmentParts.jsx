@@ -211,7 +211,8 @@ export function AppointmentActions({ appointment, who, onChanged }) {
     <div className="appt-actions">
       {actions.map((action) => (
         <Button key={action} size="sm" disabled={busy}
-          variant={action === 'cancel' || action === 'no_show' ? 'secondary' : action === 'complete' ? 'outline' : 'primary'}
+          variant={action === 'cancel' || action === 'no_show' || action === 'open_encounter'
+            ? 'secondary' : action === 'complete' ? 'outline' : 'primary'}
           onClick={() => click(action)}>
           {BUTTON_LABELS[action]}
         </Button>

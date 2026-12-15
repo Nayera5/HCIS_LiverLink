@@ -154,3 +154,13 @@ export function updateFollowUpVisit(id, data) {
 export function getRecoveryStats(planId) {
   return authRequest(`/transplant/followup/plans/${planId}/recovery/`)
 }
+
+/** The doctors' lab and imaging orders for the case's recipient and donors, with whether each is finished. */
+export function listCaseOrders(caseId) {
+  return authRequest(`/transplant/cases/${caseId}/orders/`)
+}
+
+/** Coordinator: ask the ordering doctor to follow up or re-order. data: { kind: 'lab' | 'imaging', id, note? } */
+export function reRequestCaseOrder(caseId, data) {
+  return authRequest(`/transplant/cases/${caseId}/orders/re-request/`, { method: 'POST', body: data })
+}

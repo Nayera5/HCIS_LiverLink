@@ -18,12 +18,14 @@ const fileKey = (seriesUid) => `file-${seriesUid}`
  * `preferredSeriesUid`: a SEG series to show first (the user opened it from the series list), or null.
  *
  * Returns { sources: [{ key, kind: 'ai' | 'file', id, label, analysis? }], source (the shown one), choose(key),
- *   state: 'none' | 'loading' | 'ready' | 'error', labelmap (see loadSegmentation), error, running }.
+ *   state: 'none' | 'loading' | 'ready' | 'error', labelmap (see loadSegmentation), error, running,
+ *   reload() (check the analyses again) }.
  */
 export function useAiSegmentation(studyId, seriesUid, segFiles = [], preferredSeriesUid = null) {
   const [found, setFound] = useState({ analysis: null, aiSeriesUids: [], running: false, error: '' })
   const [chosen, setChosen] = useState(preferredSeriesUid ? fileKey(preferredSeriesUid) : null)
   const [loaded, setLoaded] = useState({ key: null, labelmap: null, error: '' })
+  const [version, setVersion] = useState(0) // bumped by reload(), e.g. after the review was saved in the viewer
 
   // Another SEG series opened from the series list: show it.
   const [preferred, setPreferred] = useState(preferredSeriesUid)
@@ -45,7 +47,8 @@ export function useAiSegmentation(studyId, seriesUid, segFiles = [], preferredSe
         const running = ofSeries.some((a) => a.status === 'queued' || a.status === 'running')
         const aiSeriesUids = analyses.map((a) => a.seg_series_uid).filter(Boolean)
         setFound((previous) => (previous.analysis?.analysis_id === analysis?.analysis_id
-          && previous.analysis?.review_status === analysis?.review_status && previous.running === running
+          && previous.analysis?.review_status === analysis?.review_status
+          && previous.analysis?.reviewed_at === analysis?.reviewed_at && previous.running === running
           && previous.aiSeriesUids.join() === aiSeriesUids.join() && !previous.error
           ? previous : { analysis, aiSeriesUids, running, error: '' }))
         if (running) timer = setTimeout(check, POLL_MS)
@@ -58,7 +61,7 @@ export function useAiSegmentation(studyId, seriesUid, segFiles = [], preferredSe
       active = false
       clearTimeout(timer)
     }
-  }, [studyId, seriesUid])
+  }, [studyId, seriesUid, version])
 
   const sources = []
   if (found.analysis) {
@@ -87,7 +90,8 @@ export function useAiSegmentation(studyId, seriesUid, segFiles = [], preferredSe
     return () => { active = false }
   }, [key, kind, id])
 
-  const base = { sources, source, choose: setChosen, running: found.running, labelmap: null, error: '' }
+  const reload = () => setVersion((v) => v + 1)
+  const base = { sources, source, choose: setChosen, reload, running: found.running, labelmap: null, error: '' }
   if (!source) return found.error ? { ...base, state: 'error', error: found.error } : { ...base, state: 'none' }
   if (loaded.key !== key) return { ...base, state: 'loading' }
   if (loaded.error) return { ...base, state: 'error', error: loaded.error }

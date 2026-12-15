@@ -25,6 +25,7 @@ import { ANNOTATION_TOOLS, annotationToolName, deleteAnnotations } from '../../v
 import { dicomDate, displayInstances, seriesLabel, voiFromWindow, windowFromVoi } from '../../viewer/stack'
 import AiSegmentationSection from './AiSegmentationSection'
 import AnnotationPanel from './AnnotationPanel'
+import PanelTabs from './PanelTabs'
 
 const VIEWPORT_ID = 'liverlink-stack'
 const TOOLS = { wl: WindowLevelTool.toolName, pan: PanTool.toolName, zoom: ZoomTool.toolName }
@@ -493,6 +494,8 @@ export default function DicomStackViewport({
         </div>
 
         <aside className="dv-panel dv-panel--right" aria-label="Image adjustments">
+          <PanelTabs ai={ai ? <AiSegmentationSection ai={ai} visible={aiVisible} onToggle={onToggleAi} />
+            : <p className="dv-note dv-section">No AI segmentation for this series.</p>} image={<>
           <section className="dv-section">
             <h3 className="dv-section__title">Window / Level</h3>
             <label className="dv-field">
@@ -552,8 +555,6 @@ export default function DicomStackViewport({
             </section>
           )}
 
-          {ai && <AiSegmentationSection ai={ai} visible={aiVisible} onToggle={onToggleAi} />}
-
           <AnnotationPanel study={study} series={series} getElement={() => elementRef.current} slices={slices}
             keyImage={slices[Math.min(index, Math.max(0, count - 1))]} ready={!disabled} disabled={filterOn} active={active}
             tool={annotating ? mode : null} onChooseTool={(key) => chooseMode(key || 'wl')}
@@ -571,6 +572,7 @@ export default function DicomStackViewport({
                 : `Wheel / ↑ ↓: slice · Left drag: ${MODE_LABELS[mode]} · Middle drag: pan · Right drag: zoom · Home / End: first / last`}
             </p> */}
           </section>
+          </>} />
         </aside>
       </div>
 

@@ -16,6 +16,11 @@ import './Notifications.css'
 
 function notificationDestination(notification, can) {
   const id = notification.related_id
+  const related = notification.related_type
+
+  // Notifications about an order (e.g. a coordinator's re-request) open that order.
+  if (related === 'radiology.imagingorder' && id) return `/imaging/orders/${id}`
+  if (related === 'labs.laborder' && id) return can('labs.view') ? `/lab/orders/${id}` : '/'
 
   if (notification.type === 'appointment_reminder') {
     return can('self.appointments') ? '/my-appointments' : can('appointments.view') ? '/appointments' : '/'

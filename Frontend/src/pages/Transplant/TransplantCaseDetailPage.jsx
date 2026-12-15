@@ -1,4 +1,4 @@
-/* Transplant Case Detail – the main case hub with tabs for donors, checklist, decisions, surgery. */
+/* Transplant Case Detail – the main case hub with tabs for donors, orders, decisions, surgery. */
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useAuth } from '../../auth/authContext'
@@ -8,9 +8,8 @@ import { DonorComparison } from '../CDSS/cdssParts'
 import { useApi } from '../../hooks/useApi'
 import {
   getCase, updateCase, updateCaseStatus, listCaseDonors, addCaseDonor, updateDonorStatus, checkABO,
-  listChecklist, createChecklistItem, updateChecklistStatus, deleteChecklistItem,
   listDecisions, createDecision, listSurgeries, createSurgery, completeSurgery,
-  listTransplantStaff, addTeamMember, removeTeamMember,
+  listTransplantStaff, addTeamMember, removeTeamMember, listCaseOrders, reRequestCaseOrder,
 } from '../../api/transplant'
 import { listPatients } from '../../api/patients'
 import { fieldErrors } from '../../api/http'
@@ -40,8 +39,6 @@ export default function TransplantCaseDetailPage() {
   const donorsLoader = useCallback(() => listCaseDonors(id), [id])
   const { data: donors, reload: reloadDonors } = useApi(donorsLoader)
 
-  const checklistLoader = useCallback(() => listChecklist(id), [id])
-  const { data: checklist, reload: reloadChecklist } = useApi(checklistLoader)
 
   const decisionsLoader = useCallback(() => listDecisions(id), [id])
   const { data: decisions, reload: reloadDecisions } = useApi(decisionsLoader)
@@ -55,7 +52,6 @@ export default function TransplantCaseDetailPage() {
 
   const c = caseData
   const donorList = Array.isArray(donors) ? donors : donors?.results || []
-  const checklistItems = Array.isArray(checklist) ? checklist : checklist?.results || []
   const decisionList = Array.isArray(decisions) ? decisions : decisions?.results || []
   const surgeryList = Array.isArray(surgeries) ? surgeries : surgeries?.results || []
 
@@ -99,13 +95,6 @@ export default function TransplantCaseDetailPage() {
           <label>Referral Date</label>
           <div className="value">{c.referral_date}</div>
         </div>
-        <div className="info-card">
-          <label>Checklist</label>
-          <div className="value">{c.checklist_progress.done}/{c.checklist_progress.total} items</div>
-          <div className="checklist-progress-bar">
-            <div className="checklist-progress-fill" style={{ width: `${c.checklist_progress.percent}%` }} />
-          </div>
-        </div>
       </div>
 
       {can('transplant.manage') && (
@@ -128,7 +117,7 @@ export default function TransplantCaseDetailPage() {
 
       {/* Tabs */}
       <div className="tabs">
-        {['overview', 'donors', 'checklist', 'decisions', 'surgery', ...(can('cdss.view') ? ['decision support'] : [])].map((t) => (
+        {['overview', 'donors', 'orders', 'decisions', 'surgery', ...(can('cdss.view') ? ['decision support'] : [])].map((t) => (
           <button key={t} className={`tab-btn ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
             {t.charAt(0).toUpperCase() + t.slice(1)}
           </button>
@@ -137,7 +126,7 @@ export default function TransplantCaseDetailPage() {
 
       {tab === 'overview' && <OverviewTab donorList={donorList} />}
       {tab === 'donors' && <DonorsTab caseId={id} caseStatus={c.status} donors={donorList} reload={reloadDonors} can={can} />}
-      {tab === 'checklist' && <ChecklistTab caseId={id} recipient={c.recipient} donors={donorList} items={checklistItems} reload={reloadChecklist} can={can} />}
+      {tab === 'orders' && <CaseOrdersPanel caseId={id} can={can} />}
       {tab === 'decisions' && <DecisionsTab caseId={id} decisions={decisionList} reload={reloadDecisions} caseStatus={c.status} can={can} reloadCase={reload} />}
       {tab === 'decision support' && can('cdss.view') && <DonorComparison caseId={id} />}
       {tab === 'surgery' && <SurgeryTab caseId={id} surgeries={surgeryList} donors={donorList} reload={reloadSurgeries} caseStatus={c.status} can={can} reloadCase={reload} />}
@@ -331,119 +320,61 @@ function CoordinatorAssignment({ caseId, currentCoordinator, onSaved }) {
     )
   }
 
-  /* ── Checklist Tab ───────────────────────────────────────────────────── */
-  function ChecklistTab({ caseId, recipient, donors, items, reload, can }) {
-    const [adding, setAdding] = useState(false)
-    const [form, setForm] = useState({ item_name: '', item_type: 'lab_test', patient: '', is_required: true })
+  /* ── Case Orders (doctors' lab and imaging orders; the coordinator checks and re-requests) ── */
+  function CaseOrdersPanel({ caseId, can }) {
+    const loader = useCallback(() => listCaseOrders(caseId), [caseId])
+    const { data, error, reload } = useApi(loader)
+    const [msg, setMsg] = useState('')
     const [err, setErr] = useState('')
-    const patientOptions = [
-      recipient,
-      ...donors.map((entry) => entry.donor_detail),
-    ].filter(Boolean)
+    const rows = Array.isArray(data) ? data : []
+    const done = rows.filter((r) => r.complete).length
 
-    const handleAdd = async () => {
-      setErr('')
-      if (!form.item_name || !form.patient) {
-        setErr('Enter an item name and select the recipient or a candidate donor.')
-        return
-      }
+    const reRequest = async (row) => {
+      setMsg(''); setErr('')
+      const to = row.kind === 'imaging' && row.status === 'acquired' ? 'the radiologist' : (row.ordered_by || 'the ordering doctor')
+      const note = window.prompt(`Note to ${to} (optional):`, '')
+      if (note === null) return
       try {
-        await createChecklistItem(caseId, { ...form, case: caseId })
-        setAdding(false); setForm({ item_name: '', item_type: 'lab_test', patient: '', is_required: true })
-        reload()
-      } catch (e) { setErr(e.message || 'Could not add the checklist item.') }
+        const res = await reRequestCaseOrder(caseId, { kind: row.kind, id: row.id, note })
+        setMsg(res.detail || 'Request sent.'); reload()
+      } catch (e) { setErr(e.message || 'Could not send the request.') }
     }
-
-    const toggleStatus = async (item, newStatus) => {
-      setErr('')
-      try { await updateChecklistStatus(item.id, newStatus); reload() }
-      catch (e) { setErr(e.message || 'Could not update the checklist item.') }
-    }
-
-    const handleDelete = async (id) => {
-      setErr('')
-      try { await deleteChecklistItem(id); reload() }
-      catch (e) { setErr(e.message || 'Could not delete the checklist item.') }
-    }
-
-    const done = items.filter((i) => i.status !== 'pending').length
-    const total = items.length
 
     return (
       <div className="section-panel">
         <h3>
-          Evaluation Checklist ({done}/{total})
-          {can('transplant.manage') && <button className="btn btn-primary" onClick={() => setAdding(!adding)}>+ Add Item</button>}
+          Lab and Imaging Orders ({done}/{rows.length} finished)
+          <button className="btn" onClick={reload}>Reload</button>
         </h3>
-        {total > 0 && (
-          <div className="checklist-progress-bar" style={{ marginBottom: '1rem' }}>
-            <div className="checklist-progress-fill" style={{ width: `${total > 0 ? Math.round(done / total * 100) : 0}%` }} />
-          </div>
-        )}
-        {adding && (
-          <div style={{ marginBottom: '1rem', padding: '1rem', border: '1px solid #e5e7eb', borderRadius: 8 }}>
-            <div className="form-grid">
-              <div className="form-group">
-                <label>Item Name</label>
-                <input value={form.item_name} onChange={(e) => setForm({ ...form, item_name: e.target.value })} className="input" />
-              </div>
-              <div className="form-group">
-                <label>Type</label>
-                <select value={form.item_type} onChange={(e) => setForm({ ...form, item_type: e.target.value })} className="input">
-                  <option value="lab_test">Lab Test</option>
-                  <option value="imaging">Imaging</option>
-                  <option value="consultation">Consultation</option>
-                  <option value="document">Document</option>
-                </select>
-              </div>
-              <div className="form-group">
-                <label htmlFor="checklist-patient-picker">Recipient or Donor</label>
-                <select
-                  id="checklist-patient-picker"
-                  value={form.patient}
-                  onChange={(e) => setForm({ ...form, patient: e.target.value })}
-                  className="input"
-                >
-                  <option value="">— Select a patient —</option>
-                  {patientOptions.map((patient) => (
-                    <option key={patient.id} value={patient.id}>
-                      {patient.full_name} · {patient.mrn}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="form-group">
-                <label><input type="checkbox" checked={form.is_required} onChange={(e) => setForm({ ...form, is_required: e.target.checked })} /> Required</label>
-              </div>
-            </div>
-            {err && <p className="error-text">{err}</p>}
-            <button className="btn btn-primary" onClick={handleAdd} style={{ marginTop: 8 }}>Add Item</button>
-          </div>
-        )}
-        {err && !adding && <p className="error-text">{err}</p>}
+        <p style={{ marginTop: 0, color: '#6b7280' }}>
+          Orders placed by the doctors for the recipient and the candidate donors. Make sure every one is
+          resulted (labs) or scanned with a signed report (imaging); if not, re-request it from the ordering doctor.
+        </p>
+        {error && <p className="error-text">{error.message || 'Could not load the orders.'}</p>}
+        {err && <p className="error-text">{err}</p>}
+        {msg && <p style={{ color: '#047857' }}>{msg}</p>}
         <table className="data-table">
-          <thead><tr><th>Item</th><th>Type</th><th>Patient</th><th>Required</th><th>Status</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Order</th><th>Type</th><th>Patient</th><th>Ordered by</th><th>Date</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>
-            {items.map((item) => (
-              <tr key={item.id}>
-                <td>{item.item_name}</td>
-                <td>{item.item_type}</td>
-                <td>{item.patient_name}</td>
-                <td>{item.is_required ? 'Yes' : 'No'}</td>
-                <td><Badge variant={item.status === 'done' ? 'success' : item.status === 'waived' ? 'neutral' : 'warning'}>{item.status}</Badge></td>
+            {rows.map((r) => (
+              <tr key={`${r.kind}-${r.id}`}>
+                <td><Link to={r.kind === 'lab' ? `/lab/orders/${r.id}` : `/imaging/orders/${r.id}`}>#{r.id} · {r.name}</Link></td>
+                <td>{r.kind === 'lab' ? 'Lab' : 'Imaging'}</td>
+                <td>{r.patient_name} ({r.role})</td>
+                <td>{r.ordered_by || '—'}</td>
+                <td>{new Date(r.order_date).toLocaleDateString()}</td>
                 <td>
-                  {can('transplant.manage') && (
-                    <>
-                      {item.status === 'pending' && <button className="btn btn-success" onClick={() => toggleStatus(item, 'done')}>Done</button>}
-                      {item.status === 'pending' && <button className="btn" onClick={() => toggleStatus(item, 'waived')} style={{ marginLeft: 4 }}>Waive</button>}
-                      {item.status !== 'pending' && <button className="btn" onClick={() => toggleStatus(item, 'pending')} style={{ marginLeft: 4 }}>Reset</button>}
-                      <button className="btn btn-danger" onClick={() => handleDelete(item.id)} style={{ marginLeft: 4 }}>×</button>
-                    </>
+                  <Badge variant={r.complete ? 'success' : r.status === 'cancelled' ? 'danger' : 'warning'}>{r.status.replace('_', ' ')}</Badge>
+                  {r.progress && <div style={{ fontSize: 12, color: '#6b7280' }}>{r.progress}</div>}
+                </td>
+                <td>
+                  {!r.complete && can('transplant.manage') && (
+                    <button className="btn" onClick={() => reRequest(r)}>Re-request</button>
                   )}
                 </td>
               </tr>
             ))}
-            {items.length === 0 && <tr><td colSpan="6" className="empty-row">No checklist items.</td></tr>}
+            {data && rows.length === 0 && <tr><td colSpan="7" className="empty-row">No lab or imaging orders yet for this case's patients.</td></tr>}
           </tbody>
         </table>
       </div>

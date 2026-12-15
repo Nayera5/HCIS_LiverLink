@@ -1,4 +1,5 @@
 """Views for the transplant module (Modules 11 & 12)."""
+import datetime
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
@@ -894,3 +895,136 @@ class RecoveryStatsView(PositiveIdMixin, generics.GenericAPIView):
             'patient_role': plan.patient_role,
             'visits': FollowUpVisitSerializer(visits, many=True).data,
         })
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Case orders: the coordinator checks the doctors' lab and imaging orders
+# ───────────────────────────────────────────────────────────────────────────
+def _case_patients(case):
+    """The recipient and every candidate donor of the case."""
+    donors = [entry.donor for entry in CaseDonor.objects.filter(case=case).select_related('donor')]
+    return [case.recipient, *donors]
+
+
+def _report_state(order):
+    """'signed', 'draft' or '' for the radiology report(s) of an acquired imaging order."""
+    from apps.ai_analysis.models import RadiologyReport
+    states = set(RadiologyReport.objects.filter(study__imaging_order=order).values_list('status', flat=True))
+    if not states:
+        return ''
+    return 'signed' if states == {RadiologyReport.Status.SIGNED} else 'draft'
+
+
+def _imaging_complete(order):
+    from apps.radiology.models import ImagingOrder
+    return order.status == ImagingOrder.Status.ACQUIRED and _report_state(order) == 'signed'
+
+
+def _order_rows(case):
+    from apps.labs.models import LabOrder
+    from apps.radiology.models import ImagingOrder
+
+    patients = _case_patients(case)
+    roles = {p.pk: ('Recipient' if p.pk == case.recipient_id else 'Donor') for p in patients}
+    ids = list(roles)
+    since = case.referral_date  # only the orders placed for the transplant work-up, after the referral
+    rows = []
+    for order in (LabOrder.objects.filter(patient_id__in=ids, order_date__date__gte=since)
+                  .select_related('patient', 'ordered_by__user').prefetch_related('results__lab_test')):
+        results = list(order.results.all())
+        rows.append({
+            'kind': 'lab', 'id': order.pk, 'patient_id': order.patient_id,
+            'patient_name': order.patient.full_name, 'role': roles[order.patient_id],
+            'name': ', '.join(r.lab_test.name for r in results) or 'Lab order',
+            'ordered_by': order.ordered_by.user.get_full_name() if order.ordered_by_id else '',
+            'order_date': order.order_date, 'status': order.status,
+            'progress': f'{sum(r.value is not None for r in results)}/{len(results)} resulted',
+            'complete': order.status == LabOrder.Status.RESULTED,
+        })
+    for order in (ImagingOrder.objects.filter(patient_id__in=ids, order_date__date__gte=since)
+                  .select_related('patient', 'ordered_by__user', 'billing_service', 'acquired_by__user')):
+        progress = ''
+        if order.status == ImagingOrder.Status.ACQUIRED:
+            progress = {'signed': 'report signed', 'draft': 'report draft'}.get(
+                _report_state(order), 'no report yet')
+        rows.append({
+            'kind': 'imaging', 'id': order.pk, 'patient_id': order.patient_id,
+            'patient_name': order.patient.full_name, 'role': roles[order.patient_id],
+            'name': order.billing_service.name,
+            'ordered_by': order.ordered_by.user.get_full_name() if order.ordered_by_id else '',
+            'order_date': order.order_date, 'status': order.status, 'progress': progress,
+            # Finished only when the scan was taken AND its radiology report is signed.
+            'complete': _imaging_complete(order),
+        })
+    rows.sort(key=lambda r: r['order_date'], reverse=True)
+    return rows
+
+
+class CaseOrdersView(PositiveIdMixin, generics.GenericAPIView):
+    """GET /api/transplant/cases/<case_pk>/orders/
+    The lab and imaging orders the doctors placed for the recipient and the candidate donors, with
+    whether each one is finished (lab: all tests resulted; imaging: scan acquired)."""
+
+    permission_classes = [IsAuthenticated, CanManageTransplant]
+
+    def get(self, request, case_pk):
+        case = get_object_or_404(TransplantCase, pk=case_pk)
+        return Response(_order_rows(case))
+
+
+class CaseOrderReRequestView(PositiveIdMixin, generics.GenericAPIView):
+    """POST /api/transplant/cases/<case_pk>/orders/re-request/  {kind: lab|imaging, id, note?}
+    The coordinator asks the doctor who placed an unfinished (or cancelled) order to follow it up or
+    order it again. The coordinator cannot order tests: only doctors can."""
+
+    permission_classes = [IsAuthenticated, CanManageTransplant]
+
+    def post(self, request, case_pk):
+        from apps.labs.models import LabOrder
+        from apps.notifications.models import Notification, already_notified, notify
+        from apps.radiology.models import ImagingOrder
+
+        case = get_object_or_404(TransplantCase.objects.select_related('referred_by__user'), pk=case_pk)
+        kind, note = request.data.get('kind'), str(request.data.get('note') or '').strip()[:500]
+        model = {'lab': LabOrder, 'imaging': ImagingOrder}.get(kind)
+        if model is None:
+            raise DRFValidationError({'kind': 'Use "lab" or "imaging".'})
+        try:
+            order_id = int(request.data.get('id'))
+        except (TypeError, ValueError):
+            raise DRFValidationError({'id': 'Enter a valid order id.'})
+        patient_ids = [p.pk for p in _case_patients(case)]
+        order = get_object_or_404(model.objects.select_related('patient', 'ordered_by__user'),
+                                  pk=order_id, patient_id__in=patient_ids,
+                                  order_date__date__gte=case.referral_date)
+        finished = (order.status == LabOrder.Status.RESULTED if kind == 'lab' else _imaging_complete(order))
+        if finished:
+            raise DRFValidationError({'detail': 'This order is already finished.'})
+
+        # A scan that was taken but not reported goes to the radiologist who acquired it.
+        awaiting_report = kind == 'imaging' and order.status == ImagingOrder.Status.ACQUIRED
+        doctor = (order.acquired_by if awaiting_report and order.acquired_by_id else None) \
+            or order.ordered_by or case.referred_by
+        user = doctor.user if doctor is not None else None
+        if user is None or not user.is_active:
+            raise DRFValidationError({'detail': 'The ordering doctor has no active account.'})
+        since = timezone.now() - datetime.timedelta(hours=24)
+        if already_notified(user, Notification.Type.PENDING_TASK, order, since=since):
+            raise DRFValidationError({'detail': 'The doctor was already asked about this order today.'})
+
+        label = 'lab order' if kind == 'lab' else 'imaging order'
+        if awaiting_report:
+            message = (f'Transplant case #{case.pk}: the scan of imaging order #{order.pk} for '
+                       f'{order.patient.full_name} was acquired but has no signed report. '
+                       f'The coordinator asks you to complete and sign the report.')
+        else:
+            action = 'order it again' if order.status == 'cancelled' else 'follow it up'
+            message = (f'Transplant case #{case.pk}: the {label} #{order.pk} for {order.patient.full_name} '
+                       f'is {order.get_status_display().lower()}. The coordinator asks you to {action}.')
+        if note:
+            message += f' Note: {note}'
+        with transaction.atomic():
+            notify(user, Notification.Type.PENDING_TASK, message, title='Order re-requested', related=order)
+            audit(request, AuditLog.Action.CREATE, 'notifications.notification', entity_id=order.pk,
+                  patient=order.patient, reason=f'Re-request of {label} #{order.pk} (case #{case.pk})')
+        return Response({'detail': f'Request sent to {user.get_full_name() or user.username}.'})

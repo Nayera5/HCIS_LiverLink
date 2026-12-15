@@ -1,12 +1,12 @@
 // AI liver analysis and radiology report of each DICOM study of a patient (modules 9 and 7, spec 4.22–4.24).
-// Radiologist: run the AI on a CT series, review it (accept / edit / reject each lesion, LI-RADS category),
-// write and sign the report. Doctors read. The CDSS (Milan check) uses only reviewed results and a signed report.
+// Radiologist: run the AI on a CT series, see its review (done in the viewer's AI tab: accept / edit / reject each
+// lesion, LI-RADS category), write and sign the report. Doctors read. The CDSS (Milan check) uses only reviewed results and a signed report.
 // Donors: after the review, the radiologist confirms the graft / remnant split (CDSS GRWR and remnant checks).
 import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
   GRAFT_TYPES, HCC_LIRADS, LIRADS, confirmVolumetry, downloadSegmentation, getReport, getStudyAnalyses, getVolumetry,
-  refreshAnalysis, reviewAnalysis, runAnalysis, saveReport, signReport,
+  refreshAnalysis, runAnalysis, saveReport, signReport,
 } from '../../api/ai'
 import { getErrorMessage } from '../../api/auth'
 import { listDicomStudies } from '../../api/imaging'
@@ -42,9 +42,9 @@ const ml = (value) => (value === null || value === undefined || value === '' ? '
 const biggestSeries = (series = []) =>
   series.reduce((best, s) => (!best || s.images > best.images ? s : best), null)?.series_instance_uid || ''
 
-export default function AiAnalysisPanel({ patientId, refreshKey = 0 }) {
+export default function AiAnalysisPanel({ patientId, imagingOrderId = null, refreshKey = 0 }) {
   // refreshKey changes when images were uploaded: a new loader reloads the studies.
-  const loader = useCallback(() => listDicomStudies(patientId), [patientId, refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  const loader = useCallback(() => listDicomStudies(patientId, { imagingOrderId }), [patientId, imagingOrderId, refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const { data: studies, error, reload } = useApi(loader)
 
   return (
@@ -156,8 +156,8 @@ function StudySection({ study, refreshKey }) {
 }
 
 // `defaultOpen`: the newest analysis starts opened; older ones are one line until clicked.
+// The review itself is done in the viewer (AI tab); here it is shown read-only.
 function AnalysisCard({ analysis, manage, signed, busy, act, defaultOpen = false }) {
-  const [reviewing, setReviewing] = useState(false)
   const [open, setOpen] = useState(defaultOpen)
   const done = analysis.status === 'completed'
   const reviewed = analysis.review_status !== 'pending'
@@ -165,7 +165,7 @@ function AnalysisCard({ analysis, manage, signed, busy, act, defaultOpen = false
   const location = useLocation()
   // The viewer opens on the analysed series with the segmentation drawn over the CT.
   const viewOnImages = () => navigate(
-    `${viewerPath(analysis.study)}?series=${encodeURIComponent(analysis.series_instance_uid)}`,
+    `${viewerPath(analysis.study)}?series=${encodeURIComponent(analysis.series_instance_uid)}&panel=ai`,
     { state: { from: `${location.pathname}${location.search}` } },
   )
 
@@ -224,19 +224,17 @@ function AnalysisCard({ analysis, manage, signed, busy, act, defaultOpen = false
                 <Button size="sm" variant="secondary" onClick={download}>Download segmentation (DICOM SEG)</Button>
               </>
             )}
-            {manage && !signed && !reviewing && (
-              <Button size="sm" variant="primary" onClick={() => setReviewing(true)}>
-                {reviewed ? 'Change review' : 'Review AI result'}
+            {manage && !signed && analysis.segmentation_url && (
+              <Button size="sm" variant="primary" onClick={viewOnImages}>
+                {reviewed ? 'Change review in viewer' : 'Review in viewer'}
               </Button>
             )}
           </div>
-          {reviewing && (
-            <ReviewForm analysis={analysis} busy={busy} onCancel={() => setReviewing(false)}
-              onSubmit={async (body) => {
-                if (await act(() => reviewAnalysis(analysis.analysis_id, body), 'Review saved. The CDSS was updated.')) {
-                  setReviewing(false)
-                }
-              }} />
+          {manage && !signed && (
+            <p className="ai-muted">
+              {analysis.review_status === 'pending' ? 'Not reviewed yet. ' : ''}
+              The review (decision, diameter, LI-RADS) is done in the viewer, AI tab, while looking at the images.
+            </p>
           )}
           {analysis.analysis_type === 'donor_volumetry' && (
             reviewed && analysis.review_status !== 'rejected'
@@ -364,7 +362,7 @@ function DonorVolumetry({ analysis, manage }) {
   )
 }
 
-function LesionTable({ lesions }) {
+export function LesionTable({ lesions }) {
   if (lesions.length === 0) return <p className="ai-muted">No lesion of 10 mm or more was found.</p>
   return (
     <div className="table-wrap">
@@ -394,7 +392,7 @@ function LesionTable({ lesions }) {
 }
 
 /** One row per lesion: keep / change diameter / reject, and its LI-RADS category. */
-function ReviewForm({ analysis, busy, onSubmit, onCancel }) {
+export function ReviewForm({ analysis, busy, onSubmit, onCancel }) {
   const [rows, setRows] = useState(() => Object.fromEntries(analysis.lesions.map((l) => [l.lesion_id, {
     action: l.review_status === 'rejected' ? 'reject' : l.review_status === 'edited' ? 'edit' : 'keep',
     diameter: l.confirmed_diameter_mm ?? l.ai_diameter_mm,
