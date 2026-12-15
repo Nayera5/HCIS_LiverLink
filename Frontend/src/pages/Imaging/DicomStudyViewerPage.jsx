@@ -15,6 +15,7 @@ import { formatDate, formatDateTime } from '../../utils/format'
 import { BackIcon, ChevronIcon, SidebarIcon } from '../../viewer/icons'
 import { ORDERING_LABELS, defaultSeries, dicomDate, displayInstances, mprStatus, seriesLabel, viewModeFor } from '../../viewer/stack'
 import { useAiSegmentation } from '../../viewer/useAiSegmentation'
+import ComparisonView from './ComparisonView'
 import DicomWorkstation from './DicomWorkstation'
 import DicomStackViewport from './DicomStackViewport'
 import './DicomStudyViewer.css'
@@ -44,6 +45,8 @@ export default function DicomStudyViewerPage() {
   const [chosen, setChosen] = useState(() => searchParams.get('series'))
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [sections, setSections] = useState({ patient: true, series: true, metadata: false })
+  // Comparison mode: two series side by side (this study's or the patient's other studies).
+  const [comparing, setComparing] = useState(false)
 
   const study = data?.study
   const seriesList = data?.series || []
@@ -124,8 +127,11 @@ export default function DicomStudyViewerPage() {
             message('This study has no stored DICOM images.')
           ) : !selected ? (
             message('None of this study\'s series can be shown yet. Open the sidebar and choose a series to see why.')
+          ) : comparing ? (
+            <ComparisonView study={study} seriesList={seriesList} selectedUid={selected.series_instance_uid}
+              toolbarStart={sidebarToggle} onExit={() => setComparing(false)} />
           ) : (
-            <SeriesView key={selected.series_instance_uid} series={selected} study={study} toolbarStart={sidebarToggle}
+            <SeriesView key={selected.series_instance_uid} onCompare={() => setComparing(true)} series={selected} study={study} toolbarStart={sidebarToggle}
               segFiles={seriesList.filter((s) => s.source_series_uid === selected.series_instance_uid && s.instances?.length)
                 .map((s) => ({ seriesUid: s.series_instance_uid, instanceId: s.instances[0].instance_id, label: seriesLabel(s) }))}
               preferredSeg={targetOf(chosen) === selected.series_instance_uid && targetOf(chosen) !== chosen ? chosen : null} />
@@ -218,7 +224,8 @@ const VIEW_MODES = [
  * `toolbarStart` (the sidebar toggle) is placed at the start of the viewer's tool bar.
  */
 // `segFiles`: the stored DICOM SEG series of this series; `preferredSeg`: the one the user opened, shown first.
-function SeriesView({ series, study, toolbarStart, segFiles = [], preferredSeg = null }) {
+// `onCompare`: opens comparison mode (two series side by side).
+function SeriesView({ series, study, toolbarStart, segFiles = [], preferredSeg = null, onCompare }) {
   const [mode, setMode] = useState('stack')
   const [workstationOpened, setWorkstationOpened] = useState(false)
   // The segmentation shown on this series (AI or a stored SEG file), on every mode; kept up to date while the AI runs.
@@ -254,6 +261,8 @@ function SeriesView({ series, study, toolbarStart, segFiles = [], preferredSeg =
               title={disabled ? volume.reason : m.hint} onClick={() => choose(m.key)}>{m.label}</button>
           )
         })}
+        <button type="button" className="dv-mode" aria-pressed="false" onClick={onCompare}
+          title="Compare side by side with another series or a prior study (e.g. CT vs MRI)">Compare</button>
         <span className="dv-modebar__note">
           {volume.available
             ? VIEW_MODES.find((m) => m.key === current).hint
