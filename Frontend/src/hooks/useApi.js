@@ -25,7 +25,10 @@ export function useApi(loader) {
   }, [loader, version])
 
   const reload = useCallback(() => setVersion((v) => v + 1), [])
-  const setData = useCallback((data) => setState((prev) => ({ ...prev, data })), [])
+  // Accepts a value or an updater `(prevData) => nextData`, like React's setState.
+  const setData = useCallback((next) => setState((prev) => ({
+    ...prev, data: typeof next === 'function' ? next(prev.data) : next,
+  })), [])
   const hasDataForLoader = state.dataSource === loader && state.data !== null
 
   const loading = state.source !== loader || state.version !== version
