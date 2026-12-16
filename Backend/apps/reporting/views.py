@@ -6,13 +6,13 @@ Reporting & Analytics API (spec §15). Read-only reports computed from existing 
     GET /api/reports/transplant/     reports.transplant     super_admin, transplant_coordinator, hepatologist,
                                                             transplant_surgeon
     GET /api/reports/system-usage/   reports.system_usage   super_admin
+    GET /api/reports/imaging/        reports.imaging        super_admin, hepatologist, radiologist
 
 Query params: `date_from`, `date_to` (YYYY-MM-DD, optional, inclusive) and `export=csv|pdf`
 to download the report instead of getting JSON. (`format` is not used because DRF reserves it.)
 Every export is written to the audit log; viewing a report on screen is not (audit policy:
 dashboard reads are not logged).
 
-Imaging/AI reports are not served yet: modules 7 and 9 have no data models.
 """
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
@@ -66,3 +66,8 @@ class TransplantReportView(_ReportView):
 class SystemUsageReportView(_ReportView):
     permission_classes = [IsAuthenticated, HasCapability('reports.system_usage')]
     build_report = reports.system_usage_report
+
+
+class ImagingReportView(_ReportView):
+    permission_classes = [IsAuthenticated, HasCapability('reports.imaging')]
+    build_report = reports.imaging_report

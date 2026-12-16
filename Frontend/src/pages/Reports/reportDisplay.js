@@ -2,18 +2,15 @@
 // The report shape is documented in Backend/apps/reporting/reports.py.
 
 /**
- * Report tabs. `available: false` tabs are UI placeholders: their backend modules (radiology,
- * AI analysis) are not built yet, so `planned` lists what the tab will show.
+ * Report tabs. `available: false` marks a UI placeholder whose backend report does not exist yet
+ * (`planned` then lists what the tab will show).
  */
 export const REPORT_TABS = [
   { key: 'patients', label: 'Patients & donors', capability: 'reports.patients', available: true },
   { key: 'financial', label: 'Financial', capability: 'reports.financial', available: true },
   { key: 'system_usage', label: 'System usage', capability: 'reports.system_usage', available: true },
   { key: 'transplant', label: 'Transplant', capability: 'reports.transplant', available: true },
-  {
-    key: 'imaging', label: 'Imaging & AI', capability: 'reports.imaging', available: false,
-    planned: ['Studies per period', 'AI runs', 'Average AI processing time', '% of AI results edited by radiologists'],
-  },
+  { key: 'imaging', label: 'Imaging & AI', capability: 'reports.imaging', available: true },
 ]
 
 export const REPORT_CAPABILITIES = REPORT_TABS.map((tab) => tab.capability)

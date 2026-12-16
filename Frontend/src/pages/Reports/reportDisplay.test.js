@@ -23,9 +23,9 @@ describe('report tabs', () => {
     assert.equal(pickTab([], 'patients'), null)
   })
 
-  test('only the imaging tab is a placeholder', () => {
+  test('every tab, imaging included, is backed by a report', () => {
     const tabs = tabsFor(() => true)
-    assert.deepEqual(tabs.filter((tab) => !tab.available).map((tab) => tab.key), ['imaging'])
+    assert.deepEqual(tabs.filter((tab) => !tab.available).map((tab) => tab.key), [])
   })
 })
 

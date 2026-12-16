@@ -325,35 +325,139 @@ def _as_drf_error(exc):
 
 
 def _render_receipt_pdf(payment):
-    """A simple one-page PDF receipt for a succeeded or refunded payment."""
+    """A one-page branded PDF receipt for a succeeded or refunded payment."""
+    from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import cm
     from reportlab.pdfgen import canvas
 
-    buffer = BytesIO()
-    pdf = canvas.Canvas(buffer, pagesize=A4)
-    width, height = A4
-    y = height - 2 * cm
-
-    def line(text, size=11, gap=0.7 * cm, bold=False):
-        nonlocal y
-        pdf.setFont('Helvetica-Bold' if bold else 'Helvetica', size)
-        pdf.drawString(2 * cm, y, text)
-        y -= gap
+    teal = colors.HexColor('#11707b')
+    soft = colors.HexColor('#e8f3f4')
+    ink = colors.HexColor('#1f2933')
+    muted = colors.HexColor('#6b7780')
+    rule = colors.HexColor('#d5dde0')
 
     invoice = payment.invoice
     patient = invoice.patient
-    line('LiverLink — Payment Receipt', size=16, bold=True, gap=1.2 * cm)
-    line(f'Receipt No: {payment.receipt_no}')
-    line(f'Invoice No: {invoice.invoice_no}')
-    line(f'Patient: {patient.full_name} (MRN {patient.mrn})')
-    line(f'Amount Paid: {payment.amount} EGP')
-    line(f'Method: {payment.get_method_display()}')
-    line(f'Status: {payment.get_status_display()}')
-    line(f'Paid At: {payment.paid_at.strftime("%Y-%m-%d %H:%M")}')
+    refunded = payment.status == Payment.Status.REFUNDED
+
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    left, right = 2 * cm, width - 2 * cm
+
+    # Header band
+    band = 3.4 * cm
+    pdf.setFillColor(teal)
+    pdf.rect(0, height - band, width, band, stroke=0, fill=1)
+    pdf.setFillColor(colors.white)
+    pdf.setFont('Helvetica-Bold', 22)
+    pdf.drawString(left, height - 1.7 * cm, 'LiverLink')
+    pdf.setFont('Helvetica', 10)
+    pdf.drawString(left, height - 2.4 * cm, 'Liver Transplant Care Platform')
+    pdf.setFont('Helvetica-Bold', 16)
+    pdf.drawRightString(right, height - 1.7 * cm, 'PAYMENT RECEIPT')
+    pdf.setFont('Helvetica', 10)
+    pdf.drawRightString(right, height - 2.4 * cm, payment.receipt_no)
+
+    y = height - band - 1.4 * cm
+
+    # Amount card
+    card_h = 2.6 * cm
+    pdf.setFillColor(soft)
+    pdf.roundRect(left, y - card_h, right - left, card_h, 8, stroke=0, fill=1)
+    pdf.setFillColor(muted)
+    pdf.setFont('Helvetica', 9)
+    pdf.drawString(left + 0.7 * cm, y - 0.8 * cm, 'AMOUNT REFUNDED' if refunded else 'AMOUNT PAID')
+    pdf.setFillColor(ink)
+    pdf.setFont('Helvetica-Bold', 24)
+    pdf.drawString(left + 0.7 * cm, y - 1.9 * cm, f'{payment.amount:,.2f} EGP')
+    badge = payment.get_status_display().upper()
+    pdf.setFont('Helvetica-Bold', 9)
+    badge_w = pdf.stringWidth(badge, 'Helvetica-Bold', 9) + 0.8 * cm
+    pdf.setFillColor(colors.HexColor('#b45309') if refunded else teal)
+    pdf.roundRect(right - 0.7 * cm - badge_w, y - 1.3 * cm, badge_w, 0.7 * cm, 4, stroke=0, fill=1)
+    pdf.setFillColor(colors.white)
+    pdf.drawCentredString(right - 0.7 * cm - badge_w / 2, y - 1.08 * cm, badge)
+    y -= card_h + 1 * cm
+
+    # Details, two columns
+    paid_at = payment.paid_at.strftime('%Y-%m-%d %H:%M') if payment.paid_at else '—'
+    received = '—'
     if payment.received_by:
         staff = payment.received_by
-        line(f'Received By: {staff.user.get_full_name() or staff.user.username}')
+        received = staff.user.get_full_name() or staff.user.username
+    columns = [
+        [('Patient', patient.full_name), ('MRN', patient.mrn), ('Invoice No', invoice.invoice_no)],
+        [('Payment method', payment.get_method_display()), ('Paid at', paid_at), ('Received by', received)],
+    ]
+    col_x = [left, left + (right - left) / 2 + 0.3 * cm]
+    for x, fields in zip(col_x, columns):
+        row_y = y
+        for label, value in fields:
+            pdf.setFillColor(muted)
+            pdf.setFont('Helvetica', 8.5)
+            pdf.drawString(x, row_y, label.upper())
+            pdf.setFillColor(ink)
+            pdf.setFont('Helvetica-Bold', 11)
+            pdf.drawString(x, row_y - 0.55 * cm, str(value))
+            row_y -= 1.5 * cm
+    y -= 4.5 * cm
+
+    # Invoice items
+    pdf.setFillColor(teal)
+    pdf.setFont('Helvetica-Bold', 11)
+    pdf.drawString(left, y, 'Invoice items')
+    y -= 0.4 * cm
+    pdf.setStrokeColor(teal)
+    pdf.setLineWidth(1.2)
+    pdf.line(left, y, right, y)
+    y -= 0.65 * cm
+    pdf.setFillColor(muted)
+    pdf.setFont('Helvetica-Bold', 8.5)
+    pdf.drawString(left, y, 'SERVICE')
+    pdf.drawRightString(right - 7 * cm, y, 'QTY')
+    pdf.drawRightString(right - 3.5 * cm, y, 'UNIT PRICE')
+    pdf.drawRightString(right, y, 'TOTAL')
+    y -= 0.25 * cm
+    pdf.setStrokeColor(rule)
+    pdf.setLineWidth(0.6)
+    pdf.line(left, y, right, y)
+    y -= 0.6 * cm
+    pdf.setFillColor(ink)
+    pdf.setFont('Helvetica', 10)
+    items = list(invoice.items.select_related('service'))
+    for item in items[:12]:
+        pdf.drawString(left, y, item.service.name[:46])
+        pdf.drawRightString(right - 7 * cm, y, str(item.quantity))
+        pdf.drawRightString(right - 3.5 * cm, y, f'{item.unit_price:,.2f}')
+        pdf.drawRightString(right, y, f'{item.line_total:,.2f}')
+        y -= 0.5 * cm
+        pdf.line(left, y + 0.2 * cm, right, y + 0.2 * cm)
+        y -= 0.2 * cm
+    if len(items) > 12:
+        pdf.setFillColor(muted)
+        pdf.drawString(left, y, f'+ {len(items) - 12} more items on the invoice')
+        y -= 0.6 * cm
+    y -= 0.2 * cm
+    pdf.setFillColor(ink)
+    pdf.setFont('Helvetica', 10)
+    pdf.drawRightString(right - 3.5 * cm, y, 'Invoice total')
+    pdf.drawRightString(right, y, f'{invoice.total_amount:,.2f} EGP')
+    y -= 0.6 * cm
+    pdf.setFont('Helvetica-Bold', 11)
+    pdf.setFillColor(teal)
+    pdf.drawRightString(right - 3.5 * cm, y, 'This receipt')
+    pdf.drawRightString(right, y, f'{payment.amount:,.2f} EGP')
+
+    # Footer
+    pdf.setStrokeColor(rule)
+    pdf.line(left, 2.4 * cm, right, 2.4 * cm)
+    pdf.setFillColor(muted)
+    pdf.setFont('Helvetica', 9)
+    pdf.drawCentredString(width / 2, 1.8 * cm, 'Thank you. Please keep this receipt for your records.')
+    pdf.setFont('Helvetica', 8)
+    pdf.drawCentredString(width / 2, 1.3 * cm, 'Computer-generated receipt, valid without a signature.')
     pdf.showPage()
     pdf.save()
     buffer.seek(0)

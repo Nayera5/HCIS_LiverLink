@@ -16,6 +16,7 @@ PATIENTS = '/api/reports/patients/'
 FINANCIAL = '/api/reports/financial/'
 USAGE = '/api/reports/system-usage/'
 TRANSPLANT = '/api/reports/transplant/'
+IMAGING = '/api/reports/imaging/'
 
 
 def section(report, key):
@@ -39,6 +40,7 @@ class PermissionTests(ReportTestBase):
             FINANCIAL: {self.root, self.admin, self.billing},
             USAGE: {self.root, self.admin},
             TRANSPLANT: {self.root, self.admin, self.coord, self.hep, self.surg},
+            IMAGING: {self.root, self.admin, self.hep, self.rad},
         }
         everyone = [self.root, self.admin, self.coord, self.hep, self.rad, self.surg, self.billing,
                     self.nojob, self.pat_user]
@@ -227,6 +229,56 @@ class TransplantReportTests(ReportTestBase):
         r = self.get(self.hep, TRANSPLANT, export='csv')
         self.assertEqual(r.status_code, 200)
         self.assertIn('Time from referral to surgery', r.content.decode('utf-8-sig'))
+
+
+
+class ImagingReportTests(ReportTestBase):
+    def setUp(self):
+        super().setUp()
+        import datetime as dt
+        from django.utils import timezone as tz
+        from apps.ai_analysis.models import AIAnalysis
+        from apps.billing.models import Service
+        from apps.radiology.models import DicomStudy, ImagingOrder
+
+        ct, _ = Service.objects.get_or_create(code='IMG-T1', defaults={
+            'name': 'Test CT', 'category': 'imaging', 'price': 100})
+        hep, rad = self.hep.staff_profile, self.rad.staff_profile
+        order = ImagingOrder.objects.create(patient=self.own, ordered_by=hep, billing_service=ct,
+                                            clinical_indication='HCC screening', status='acquired')
+        ImagingOrder.objects.create(patient=self.other, ordered_by=hep, billing_service=ct,
+                                    clinical_indication='Follow-up')
+        study = DicomStudy.objects.create(patient=self.own, uploaded_by=self.rad, imaging_order=order)
+        now = tz.now()
+
+        def run(seconds, review, status='completed'):
+            done = status == 'completed'
+            return AIAnalysis.objects.create(
+                study=study, series_instance_uid='1.2.3', requested_by=rad, status=status,
+                review_status=review, started_at=now if done else None,
+                finished_at=now + dt.timedelta(seconds=seconds) if done else None)
+        run(60, 'accepted')
+        run(120, 'edited')
+        run(0, 'pending', status='failed')
+
+    def test_numbers(self):
+        report = self.get(self.rad, IMAGING).data
+        self.assertEqual(summary(report, 'Imaging orders'), 2)
+        self.assertEqual(summary(report, 'Scans acquired'), 1)
+        self.assertEqual(summary(report, 'Studies uploaded'), 1)
+        self.assertEqual(summary(report, 'AI runs'), 3)
+        self.assertEqual(summary(report, 'Average AI processing time'), '1 min 30 s')
+        self.assertEqual(summary(report, 'AI results edited by radiologists'), '50.0%')
+        self.assertEqual(section(report, 'orders_by_exam')['rows'], [['Test CT', 'IMG-T1', 2, 1]])
+        self.assertEqual(section(report, 'ai_runs_by_type')['rows'][0],
+                         ['Liver and lesions', 3, 2, 1, '1 min 30 s'])
+
+    def test_date_filter_and_export(self):
+        report = self.get(self.rad, IMAGING, date_to='2000-01-01').data
+        self.assertEqual(summary(report, 'AI runs'), 0)
+        self.assertEqual(summary(report, 'Average AI processing time'), '—')
+        r = self.get(self.hep, IMAGING, export='pdf')
+        self.assertEqual(r.status_code, 200)
 
 
 class ExportTests(ReportTestBase):

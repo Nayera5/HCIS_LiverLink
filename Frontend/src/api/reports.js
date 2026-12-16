@@ -7,6 +7,7 @@ const REPORT_PATHS = {
   financial: 'financial',
   system_usage: 'system-usage',
   transplant: 'transplant',
+  imaging: 'imaging',
 }
 
 /** params: { date_from, date_to } (YYYY-MM-DD, optional). */

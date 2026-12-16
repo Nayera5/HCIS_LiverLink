@@ -309,3 +309,101 @@ def system_usage_report(date_from=None, date_to=None):
                  status_rows, chart_column=1),
     ]
     return _report('system_usage', 'System usage report', date_from, date_to, summary, sections)
+
+
+# --------------------------------------------------------------------------- imaging & AI
+
+def _duration_text(seconds):
+    if seconds is None:
+        return '—'
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f'{seconds} s'
+    minutes, seconds = divmod(seconds, 60)
+    return f'{minutes} min {seconds:02d} s'
+
+
+def imaging_report(date_from=None, date_to=None):
+    """
+    Imaging orders, DICOM studies and AI analyses (spec §15 imaging/AI statistics).
+
+    Period: orders by order date, studies by upload date, AI analyses and their review by the
+    date the analysis was requested.
+    AI processing time = finished_at - started_at of completed analyses (both timestamps set).
+    % edited = AI results the radiologist edited / reviewed AI results (accepted + edited + rejected).
+    """
+    from apps.ai_analysis.models import AIAnalysis, RadiologyReport
+    from apps.radiology.models import DicomStudy, ImagingOrder
+
+    orders = in_period(ImagingOrder.objects.all(), 'order_date__date', date_from, date_to)
+    studies = in_period(DicomStudy.objects.all(), 'created_at__date', date_from, date_to)
+    analyses = in_period(AIAnalysis.objects.all(), 'created_at__date', date_from, date_to)
+    signed = in_period(RadiologyReport.objects.filter(status=RadiologyReport.Status.SIGNED),
+                       'signed_at__date', date_from, date_to)
+
+    # Orders by examination (catalog service).
+    by_exam = (orders.values('billing_service__code', 'billing_service__name')
+               .annotate(n=Count('pk'), acquired=Count('pk', filter=Q(status=ImagingOrder.Status.ACQUIRED)))
+               .order_by('-n', 'billing_service__name'))
+    exam_rows = [[row['billing_service__name'], row['billing_service__code'], row['n'], row['acquired']]
+                 for row in by_exam]
+
+    study_months = (studies.annotate(month=TruncMonth('created_at')).values('month')
+                    .annotate(n=Count('pk')).order_by('month'))
+    study_rows = [[month_label(row['month']), row['n']] for row in study_months]
+
+    # AI runs by type, with outcome and average processing time.
+    completed = analyses.filter(status=AIAnalysis.Status.COMPLETED,
+                                started_at__isnull=False, finished_at__isnull=False)
+    durations = {}
+    for kind, started, finished in completed.values_list('analysis_type', 'started_at', 'finished_at'):
+        durations.setdefault(kind, []).append((finished - started).total_seconds())
+    all_durations = [d for values in durations.values() for d in values]
+    type_counts = {row['analysis_type']: row for row in analyses.values('analysis_type').annotate(
+        n=Count('pk'),
+        done=Count('pk', filter=Q(status=AIAnalysis.Status.COMPLETED)),
+        failed=Count('pk', filter=Q(status=AIAnalysis.Status.FAILED)),
+    )}
+    type_rows = []
+    for value, label in AIAnalysis.AnalysisType.choices:
+        row = type_counts.get(value, {})
+        values = durations.get(value)
+        type_rows.append([label, row.get('n', 0), row.get('done', 0), row.get('failed', 0),
+                          _duration_text(sum(values) / len(values) if values else None)])
+
+    review_counts = dict(analyses.values_list('review_status').annotate(n=Count('pk'))
+                         .values_list('review_status', 'n'))
+    reviewed = sum(review_counts.get(s, 0) for s in (AIAnalysis.ReviewStatus.ACCEPTED,
+                                                      AIAnalysis.ReviewStatus.EDITED,
+                                                      AIAnalysis.ReviewStatus.REJECTED))
+    edited = review_counts.get(AIAnalysis.ReviewStatus.EDITED, 0)
+
+    ai_months = (analyses.annotate(month=TruncMonth('created_at')).values('month')
+                 .annotate(n=Count('pk')).order_by('month'))
+    ai_month_rows = [[month_label(row['month']), row['n']] for row in ai_months]
+
+    summary = [
+        ('Imaging orders', orders.count()),
+        ('Scans acquired', orders.filter(status=ImagingOrder.Status.ACQUIRED).count()),
+        ('Studies uploaded', studies.count()),
+        ('Signed radiology reports', signed.count()),
+        ('AI runs', analyses.count()),
+        ('Average AI processing time',
+         _duration_text(sum(all_durations) / len(all_durations) if all_durations else None)),
+        ('AI results edited by radiologists', _percent(edited, reviewed)),
+    ]
+    sections = [
+        _section('orders_by_status', 'Imaging orders by status', ['Status', 'Orders'],
+                 _choice_counts(orders, 'status', ImagingOrder.Status.choices), chart_column=1),
+        _section('orders_by_exam', 'Imaging orders by examination',
+                 ['Examination', 'Code', 'Orders', 'Acquired'], exam_rows, chart_column=2),
+        _section('studies_by_month', 'Studies uploaded by month', ['Month', 'Studies'],
+                 study_rows, chart_column=1),
+        _section('ai_runs_by_month', 'AI runs by month', ['Month', 'AI runs'], ai_month_rows, chart_column=1),
+        _section('ai_runs_by_type', 'AI runs by analysis type',
+                 ['Analysis', 'Runs', 'Completed', 'Failed', 'Average processing time'], type_rows,
+                 chart_column=1),
+        _section('ai_review', 'Radiologist review of AI results', ['Review', 'AI results'],
+                 _choice_counts(analyses, 'review_status', AIAnalysis.ReviewStatus.choices), chart_column=1),
+    ]
+    return _report('imaging', 'Imaging & AI report', date_from, date_to, summary, sections)
