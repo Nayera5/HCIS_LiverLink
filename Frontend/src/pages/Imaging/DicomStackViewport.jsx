@@ -290,6 +290,7 @@ export default function DicomStackViewport({
   // Hidden on the server-enhanced preview, which is not drawn by the viewport.
   const labelmap = ai?.state === 'ready' ? ai.labelmap : null
   const overlayOn = Boolean(labelmap) && aiVisible && !filterOn
+  const aiHidden = ai?.hidden
   useEffect(() => {
     const element = elementRef.current
     const canvas = overlayRef.current
@@ -298,12 +299,12 @@ export default function DicomStackViewport({
       const viewport = viewportRef.current
       const instanceId = overlayOn ? instances[viewport?.getCurrentImageIdIndex() ?? -1]?.instance_id : null
       drawStackOverlay(canvas, viewport, instanceId != null ? labelmap.slices.get(instanceId) : null,
-        labelmap || { columns: 0, rows: 0 })
+        labelmap || { columns: 0, rows: 0 }, aiHidden)
     }
     draw()
     element.addEventListener(CoreEnums.Events.IMAGE_RENDERED, draw)
     return () => element.removeEventListener(CoreEnums.Events.IMAGE_RENDERED, draw)
-  }, [engineState.ready, overlayOn, labelmap, instances])
+  }, [engineState.ready, overlayOn, labelmap, aiHidden, instances])
 
   const shownError = noImages ? 'This series has no image file available.' : loadError
 
@@ -530,7 +531,7 @@ export default function DicomStackViewport({
 
         {!compact && (
         <aside className="dv-panel dv-panel--right" aria-label="Image adjustments">
-          <PanelTabs ai={ai ? <AiSegmentationSection ai={ai} visible={aiVisible} onToggle={onToggleAi} />
+          <PanelTabs ai={ai ? <AiSegmentationSection ai={ai} visible={aiVisible} onToggle={onToggleAi} series={series} study={study} />
             : <p className="dv-note dv-section">No AI segmentation for this series.</p>} image={<>
           <section className="dv-section">
             <h3 className="dv-section__title">Window / Level</h3>

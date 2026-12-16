@@ -20,6 +20,8 @@ class AIAnalysisSerializer(serializers.ModelSerializer):
     reviewed_by_name = serializers.SerializerMethodField()
     segmentation_url = serializers.SerializerMethodField()
     warnings = serializers.SerializerMethodField()
+    segment_volumes_ml = serializers.SerializerMethodField()
+    segment_masks = serializers.SerializerMethodField()
 
     class Meta:
         model = AIAnalysis
@@ -27,7 +29,7 @@ class AIAnalysisSerializer(serializers.ModelSerializer):
                   'model_version', 'status', 'error_message', 'ai_liver_volume_ml', 'confirmed_liver_volume_ml',
                   'review_status', 'reviewed_by', 'reviewed_by_name', 'reviewed_at', 'review_note',
                   'requested_by', 'requested_by_name', 'created_at', 'started_at', 'finished_at',
-                  'seg_series_uid', 'segmentation_url', 'warnings', 'lesions']
+                  'seg_series_uid', 'segmentation_url', 'warnings', 'segment_volumes_ml', 'segment_masks', 'lesions']
 
     def get_reviewed_by_name(self, obj):
         return obj.reviewed_by.user.get_full_name() if obj.reviewed_by else ''
@@ -37,6 +39,14 @@ class AIAnalysisSerializer(serializers.ModelSerializer):
 
     def get_warnings(self, obj):
         return (obj.ai_result or {}).get('warnings', [])
+
+    def get_segment_volumes_ml(self, obj):
+        """AI volume of each Couinaud segment, e.g. {'I': 61.2, ...}; empty when the segments step did not run."""
+        return (obj.ai_result or {}).get('segment_volumes_ml') or {}
+
+    def get_segment_masks(self, obj):
+        """State of a request to add the segment masks to an older run (see services.request_segment_masks), or null."""
+        return (obj.ai_result or {}).get('segment_masks_update')
 
 
 class RunSerializer(serializers.Serializer):

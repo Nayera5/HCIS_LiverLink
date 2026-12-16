@@ -22,7 +22,7 @@ import {
   ZoomTool, annotation as csAnnotation,
 } from '@cornerstonejs/tools'
 import { fetchDicomInfo, fetchDicomPreview } from '../../api/imaging'
-import { addAiOverlay, removeAiOverlay, setAiOverlayVisible } from '../../viewer/aiOverlay'
+import { addAiOverlay, removeAiOverlay, setAiOverlaySegmentsVisible, setAiOverlayVisible } from '../../viewer/aiOverlay'
 import { imageIdFor, initCornerstone } from '../../viewer/cornerstone'
 import AiSegmentationSection from './AiSegmentationSection'
 import PanelTabs from './PanelTabs'
@@ -298,11 +298,14 @@ export default function DicomWorkstation({
     }
   }, [ready, labelmap, series, volumeId, viewportId, segmentationId])
 
+  const aiHidden = ai?.hidden
   useEffect(() => {
     if (overlay.state !== 'ready') return
-    setAiOverlayVisible(VIEWS.map((v) => viewportId(v.key)), segmentationId, aiVisible)
+    const ids2d = VIEWS.map((v) => viewportId(v.key))
+    setAiOverlayVisible(ids2d, segmentationId, aiVisible)
+    if (labelmap && aiHidden) setAiOverlaySegmentsVisible(ids2d, segmentationId, labelmap, aiHidden)
     engineRef.current?.render()
-  }, [overlay.state, aiVisible, viewportId, segmentationId])
+  }, [overlay.state, aiVisible, aiHidden, labelmap, viewportId, segmentationId])
   const aiShown = overlay.state === 'error' ? { ...ai, state: 'error', error: overlay.error } : ai
 
   // --- Volume streaming progress and load errors.
@@ -588,7 +591,7 @@ export default function DicomWorkstation({
           <>
             <span className="dv-toolbar__sep" aria-hidden="true" />
             <button type="button" className={`dv-tool${aiVisible ? ' is-active' : ''}`} aria-pressed={aiVisible}
-              title="Show or hide the AI segmentation (liver and lesions) on the 2D views"
+              title="Show or hide the AI segmentation (liver, Couinaud segments, lesions) on the 2D views"
               onClick={onToggleAi}><span>AI overlay</span></button>
           </>
         )}
@@ -695,7 +698,7 @@ export default function DicomWorkstation({
         {panelOpen && (
           <aside className="dv-panel dv-panel--right" aria-label="Image adjustments">
             <PanelTabs ai={ai ? (
-              <AiSegmentationSection ai={aiShown} visible={aiVisible} onToggle={onToggleAi}
+              <AiSegmentationSection ai={aiShown} visible={aiVisible} onToggle={onToggleAi} series={series} study={study}
                 note="Shown on the axial, sagittal and coronal views." />
             ) : <p className="dv-note dv-section">No AI segmentation for this series.</p>} image={<>
             <section className="dv-section">

@@ -1,11 +1,14 @@
 """AI analysis API tests. The AI service is replaced by a fake (client functions are mocked)."""
+import base64
 import io
 import shutil
 import tempfile
 import zipfile
+import zlib
 from datetime import timedelta
 from pathlib import Path
 
+import numpy as np
 import pydicom
 from decimal import Decimal
 from unittest import mock
@@ -192,6 +195,43 @@ class AIAnalysisTests(AIAnalysisBase):
         r = self.client.post(f'/api/ai/analyses/{pk}/refresh/')
         self.assertEqual((r.status_code, r.data['status'], len(r.data['lesions'])), (200, 'completed', 2))
         self.assertEqual(self.client.post(f'/api/ai/analyses/{pk}/refresh/').status_code, 400)  # already done
+
+    def test_segment_masks_replace_the_seg_file_and_keep_the_review(self):
+        analysis = self.completed_analysis()
+        self.review(analysis, decision='accepted')
+        old_file = AIAnalysis.objects.get(pk=analysis.pk).seg_file.name
+        new_seg = tiny_dicom('1.2.3.777')
+        added = mock.patch.object(client, 'add_segment_masks', return_value={'status': 'queued'}).start()
+        client.get_job.return_value = {'job_id': 'job1', 'status': 'completed', 'masks': {'status': 'completed'}}
+        client.download.return_value = new_seg
+        url = f'/api/ai/analyses/{analysis.pk}/segment-masks/'
+
+        self.as_(self.hep)
+        self.assertEqual(self.client.post(url).status_code, 403)  # radiologists only
+        self.as_(self.rad)
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(url)
+        self.assertEqual(r.status_code, 202, r.data)
+        self.assertEqual(added.call_args[0][0], 'job1')
+        analysis.refresh_from_db()
+        self.assertEqual(analysis.seg_series_uid, '1.2.3.777')
+        self.assertNotEqual(analysis.seg_file.name, old_file)
+        self.assertEqual(analysis.review_status, 'accepted')  # measurements and review untouched
+        self.assertEqual(self.client.get(f'/api/ai/analyses/{analysis.pk}/').data['segment_masks']['status'], 'completed')
+
+        client.get_job.return_value = {'job_id': 'job1', 'status': 'completed',
+                                       'masks': {'status': 'failed', 'error': 'no segments'}}
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(url)
+        state = self.client.get(f'/api/ai/analyses/{analysis.pk}/').data['segment_masks']
+        self.assertEqual((state['status'], state['error']), ('failed', 'no segments'))
+        analysis.refresh_from_db()
+        self.assertEqual(analysis.seg_series_uid, '1.2.3.777')  # the last good file stays
+
+    def test_segment_masks_need_a_finished_run(self):
+        pk = self.running_analysis().pk
+        self.as_(self.rad)
+        self.assertEqual(self.client.post(f'/api/ai/analyses/{pk}/segment-masks/').status_code, 400)
 
     def test_run_lost_before_reaching_the_service_fails_and_frees_the_series(self):
         lost = AIAnalysis.objects.create(study=self.study, series_instance_uid=SERIES,  # queued, never sent
@@ -612,7 +652,7 @@ class DonorVolumetryTests(AIAnalysisBase):
                                                      status='open', message__contains='confirmed volumetry').exists())
 
 
-def seg_dataset(sources, number=1, per_frame_segment=True):
+def seg_dataset(sources, number=1, per_frame_segment=True, label='Liver'):
     """A binary-like SEG of one segment, one 2 × 2 frame per source SOP instance UID (pixels stored as 8-bit)."""
     from pydicom.dataset import Dataset
     from pydicom.sequence import Sequence
@@ -628,7 +668,7 @@ def seg_dataset(sources, number=1, per_frame_segment=True):
     seg.HighBit, seg.PixelRepresentation = 7, 0
     seg.PixelData = bytes([1, 0, 0, 1]) * len(sources)
     segment = Dataset()
-    segment.SegmentNumber, segment.SegmentLabel = number, 'Liver'
+    segment.SegmentNumber, segment.SegmentLabel = number, label
     seg.SegmentSequence = Sequence([segment])
 
     def identification():
@@ -654,6 +694,13 @@ def seg_dataset(sources, number=1, per_frame_segment=True):
 
 
 class SegLabelmapTests(AIAnalysisBase):
+    def setUp(self):
+        super().setUp()
+        # The SEG frames name their CT slice by SOP Instance UID: give the stored test images one.
+        for item in DicomInstance.objects.filter(study=self.study, sop_instance_uid=''):
+            item.sop_instance_uid = generate_uid()
+            item.save(update_fields=['sop_instance_uid'])
+
     def test_segment_number_per_frame_or_shared(self):
         # A liver-only SEG may name its one segment in the shared functional groups instead of in each frame.
         instances = list(DicomInstance.objects.filter(study=self.study, series_instance_uid=SERIES).order_by('pk'))
@@ -661,11 +708,29 @@ class SegLabelmapTests(AIAnalysisBase):
         for per_frame in (True, False):
             with self.subTest(per_frame_segment=per_frame):
                 result = services.seg_labelmap(seg_dataset(sources, per_frame_segment=per_frame), self.study, SERIES)
-                self.assertEqual(result['segments'], [{'value': 1, 'label': 'Liver'}])
+                self.assertEqual(result['segments'], [{'value': 1, 'label': 'Liver', 'kind': 'liver'}])
                 self.assertEqual(sorted(s['instance_id'] for s in result['slices']), [i.pk for i in instances])
 
+    def test_lesions_are_drawn_over_couinaud_segments(self):
+        # Couinaud segments come after the lesions in the AI's SEG, but a lesion must stay visible over its segment.
+        from pydicom.dataset import Dataset
+        from pydicom.sequence import Sequence
+        instance = DicomInstance.objects.filter(study=self.study, series_instance_uid=SERIES).order_by('pk').first()
+        seg = seg_dataset([instance.sop_instance_uid] * 3)
+        labels = {1: 'Liver', 2: 'Lesion 1', 3: 'Couinaud VII'}
+        seg.SegmentSequence = Sequence([Dataset() for _ in labels])
+        for item, (number, label) in zip(seg.SegmentSequence, labels.items()):
+            item.SegmentNumber, item.SegmentLabel = number, label
+        for group, number in zip(seg.PerFrameFunctionalGroupsSequence, labels):
+            group.SegmentIdentificationSequence[0].ReferencedSegmentNumber = number
+        seg.PixelData = bytes([1, 1, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0])  # liver all, lesion 1 px, segment 3 px
+        result = services.seg_labelmap(seg, self.study, SERIES)
+        self.assertEqual([s['kind'] for s in result['segments']], ['liver', 'lesion', 'couinaud'])
+        image = np.frombuffer(zlib.decompress(base64.b64decode(result['slices'][0]['data'])), np.uint8)
+        self.assertEqual(list(image), [3, 2, 3, 1])
+
     def test_missing_seg_file_is_a_clear_error(self):
-        analysis = AIAnalysis.objects.create(study=self.study, patient=self.other, series_instance_uid=SERIES,
+        analysis = AIAnalysis.objects.create(study=self.study, series_instance_uid=SERIES,
                                              requested_by=self.rad.staff_profile)
         analysis.seg_file.name = 'ai/missing/seg.dcm'
         with self.assertRaisesMessage(services.AnalysisError, 'missing from storage'):

@@ -10,7 +10,8 @@ One analysis job: CT in, masks and measurements out.
          segments  task "liver_segments" (optional) -> Couinaud segments I-VIII
     3. measurements.find_lesions: clean-up, lesion count, volume, diameter, segment
     4. outputs: liver.nii.gz, lesions.nii.gz (label n = lesion n), preview.png, result.json
-       and, for DICOM input, segmentation.dcm (DICOM SEG for the viewer: liver + one segment per lesion)
+       and, for DICOM input, segmentation.dcm (DICOM SEG for the viewer: liver, one segment per lesion and, when
+       the segments task ran, the Couinaud segments I-VIII)
 """
 import functools
 import os
@@ -239,8 +240,10 @@ def save_preview(ct, liver, label_map, lesions, path):
     plt.close(fig)
 
 
-def write_dicom_seg(dicom_files, ct_image, liver, label_map, lesions, path):
-    """DICOM SEG for the viewer: segment 1 = liver, segment n+1 = lesion n.
+def write_dicom_seg(dicom_files, ct_image, liver, label_map, lesions, path, segment_masks=None):
+    """DICOM SEG for the viewer: segment 1 = liver, segment n+1 = lesion n, then one segment per Couinaud
+    segment found (label "Couinaud I" ... "Couinaud VIII", inside the liver mask), numbered after the lesions so
+    the liver and lesion numbers stay the same with or without them. segment_masks: {1..8: mask} or None.
 
     Each DICOM file gets the mask slice at its own ImagePositionPatient, so the result does not
     depend on file names, InstanceNumber or the slice order the viewer uses. Masks come from the
@@ -254,7 +257,9 @@ def write_dicom_seg(dicom_files, ct_image, liver, label_map, lesions, path):
     if sorted(slice_of) != list(range(liver.shape[0])):
         raise PipelineError('DICOM slice positions do not match the CT volume; DICOM SEG not written.')
 
-    masks = [liver] + [label_map == lesion['lesion_no'] for lesion in lesions]
+    couinaud = [(n, segment_masks[n] & liver) for n in sorted(segment_masks or {}) if n in measurements.COUINAUD]
+    couinaud = [(n, mask) for n, mask in couinaud if mask.any()]
+    masks = [liver] + [label_map == lesion['lesion_no'] for lesion in lesions] + [mask for _, mask in couinaud]
     pixels = np.stack([np.stack([mask[z] for mask in masks], axis=-1) for z in slice_of])
 
     algorithm = hd.AlgorithmIdentificationSequence(
@@ -270,15 +275,63 @@ def write_dicom_seg(dicom_files, ct_image, liver, label_map, lesions, path):
     for lesion in lesions:
         descriptions.append(segment(lesion['lesion_no'] + 1, f"Lesion {lesion['lesion_no']}",
                                     codes.SCT.MorphologicallyAbnormalStructure, codes.SCT.Neoplasm))
+    for k, (n, _) in enumerate(couinaud):
+        descriptions.append(segment(len(lesions) + 2 + k, f'Couinaud {measurements.COUINAUD[n]}',
+                                    codes.SCT.Organ, codes.SCT.Liver))
 
     seg = hd.seg.Segmentation(
         source_images=sources, pixel_array=pixels, segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
         segment_descriptions=descriptions, series_instance_uid=hd.UID(), series_number=900,
         sop_instance_uid=hd.UID(), instance_number=1, manufacturer='LiverLink',
         manufacturer_model_name='LiverLink AI service', software_versions=model_version(),
-        device_serial_number='none', series_description='AI liver and lesions (needs review)',
+        device_serial_number='none',
+        series_description=f"AI liver{', segments' if couinaud else ''} and lesions (needs review)",
         content_label='AI_LIVER', content_description='AI suggestion, needs radiologist review')
     seg.save_as(str(path))
+
+
+def add_segment_masks(job_dir, input_path, lesions, series_uid=None, acquisition_number=None,
+                      on_step=lambda step: None):
+    """Add the Couinaud segment masks to the DICOM SEG of a finished job, without running the whole analysis again.
+
+    Only the liver_segments task runs, on the CT around the job's own liver mask; the job's liver and lesion masks
+    are reused as they are, so its measurements (and the radiologist's review of them) do not change. The DICOM
+    files of the series are sent again (input_path, a .zip): the SEG refers to them. job_dir/segmentation.dcm is
+    replaced. Returns the segment volumes {'I': mL, ...}."""
+    job_dir = Path(job_dir)
+    work = job_dir / 'masks_work'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    try:
+        on_step('preparing')
+        ct_path, _, dicom_files = load_ct(input_path, work, series_uid, acquisition_number)
+        if not dicom_files:
+            raise PipelineError('Send the DICOM files of the series (.zip): the segmentation file refers to them.')
+        reference = sitk.ReadImage(str(ct_path))
+        liver_path = job_dir / 'liver.nii.gz'
+        if not liver_path.exists() or not (job_dir / 'lesions.nii.gz').exists():
+            raise PipelineError('The masks of this job are no longer stored: run the whole analysis again.')
+        liver = _read_mask(liver_path)
+        label_map = sitk.GetArrayFromImage(sitk.ReadImage(str(job_dir / 'lesions.nii.gz'))).astype(np.uint8)
+        shape = tuple(reversed(reference.GetSize()))
+        if liver.shape != shape or label_map.shape != shape:
+            raise PipelineError('These DICOM files do not form the CT this job analysed (different size).')
+
+        crop_path = work / 'ct_liver.nii.gz'
+        box = crop_to_liver(ct_path, liver_path, crop_path)
+        on_step('segments')
+        run_task(crop_path, work / 'ts_segments', 'liver_segments')
+        segment_masks = {n: _paste(m, box, shape) for n, m in _segment_masks(work / 'ts_segments').items()}
+        if not segment_masks:
+            raise PipelineError('The segments model found no Couinaud segment in this CT.')
+
+        on_step('dicom_seg')
+        write_dicom_seg(dicom_files, reference, liver, label_map, lesions, work / 'segmentation.dcm', segment_masks)
+        os.replace(work / 'segmentation.dcm', job_dir / 'segmentation.dcm')
+        spacing_zyx = tuple(reversed(reference.GetSpacing()))
+        return measurements.segment_volumes_ml(segment_masks, liver, spacing_zyx)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def analyse(job_dir, input_path, series_uid=None, acquisition_number=None, include_segments=True, fast_liver=None,
@@ -336,7 +389,7 @@ def analyse(job_dir, input_path, series_uid=None, acquisition_number=None, inclu
     if dicom_files:
         try:
             timed('dicom_seg', write_dicom_seg, dicom_files, reference, liver, label_map, lesions,
-                  job_dir / 'segmentation.dcm')
+                  job_dir / 'segmentation.dcm', segment_masks)
         except Exception as exc:  # the measurements are still valid without the SEG file
             warnings.append(f'DICOM SEG not written: {exc}')
 

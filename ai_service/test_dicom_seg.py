@@ -8,6 +8,7 @@ flipped image shows up as a mismatch.
 Run:  .venv\\Scripts\\python -m unittest -v
 """
 import random
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -120,6 +121,84 @@ class DicomSegTests(unittest.TestCase):
                 np.testing.assert_array_equal(masks[..., 1] > 0, expected_liver & is_lesion_slice)
                 checked += 1
             self.assertEqual(checked, SLICES)
+
+    def test_couinaud_segments_follow_the_lesions_inside_the_liver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            source = tmp / 'source'
+            source.mkdir()
+            write_fake_series(source)
+            job = tmp / 'job'
+            job.mkdir()
+            with zipfile.ZipFile(tmp / 'ct.zip', 'w') as zf:
+                for f in source.iterdir():
+                    zf.write(f, f.name)
+            ct_path, _, files = pipeline.load_ct(tmp / 'ct.zip', job)
+            ct = sitk.ReadImage(str(ct_path))
+            liver = sitk.GetArrayFromImage(ct) > 0
+            label_map = np.zeros(liver.shape, np.uint8)
+            label_map[:2][liver[:2]] = 1
+            half = liver.shape[0] // 2
+            seg_ii = np.zeros_like(liver)
+            seg_ii[:half] = True          # spills outside the liver: must be clipped to it
+            seg_vii = np.zeros_like(liver)
+            seg_vii[half:] = True
+            empty = np.zeros_like(liver)  # a segment the model did not find: left out
+
+            pipeline.write_dicom_seg(files, ct, liver, label_map, [{'lesion_no': 1}], job / 'seg.dcm',
+                                     {2: seg_ii, 7: seg_vii, 4: empty})
+            seg = hd.seg.segread(job / 'seg.dcm')
+            self.assertEqual([(s.SegmentNumber, s.SegmentLabel) for s in seg.SegmentSequence],
+                             [(1, 'Liver'), (2, 'Lesion 1'), (3, 'Couinaud II'), (4, 'Couinaud VII')])
+            for path in files:
+                ds = pydicom.dcmread(path, stop_before_pixels=True)
+                masks = seg.get_pixels_by_source_instance(
+                    [ds.SOPInstanceUID], segment_numbers=[1, 3], ignore_spatial_locations=True)[0]
+                np.testing.assert_array_equal(masks[..., 1] > 0, (masks[..., 1] > 0) & (masks[..., 0] > 0))
+
+    def test_segment_masks_are_added_to_a_finished_job_without_the_other_models(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            source = tmp / 'source'
+            source.mkdir()
+            write_fake_series(source)
+            with zipfile.ZipFile(tmp / 'ct.zip', 'w') as zf:
+                for f in source.iterdir():
+                    zf.write(f, f.name)
+            # a finished job: its liver and lesion masks, as analyse() left them
+            job = tmp / 'job'
+            job.mkdir()
+            ct_path, _, _ = pipeline.load_ct(tmp / 'ct.zip', job)
+            ct = sitk.ReadImage(str(ct_path))
+            liver = sitk.GetArrayFromImage(ct) > 0
+            lesions = np.zeros(liver.shape, np.uint8)
+            lesions[:2][liver[:2]] = 1
+            pipeline._save_like(liver.astype(np.uint8), ct, job / 'liver.nii.gz')
+            pipeline._save_like(lesions, ct, job / 'lesions.nii.gz')
+            shutil.rmtree(job / 'dicom')
+
+            tasks = []
+
+            def fake_task(crop_path, out_dir, task, **kwargs):  # segment 2 in the upper half of the crop, 7 below
+                tasks.append(task)
+                crop = sitk.ReadImage(str(crop_path))
+                out_dir.mkdir(parents=True)
+                array = np.zeros(tuple(reversed(crop.GetSize())), np.uint8)
+                half = array.shape[0] // 2
+                for n, part in ((2, np.s_[:half]), (7, np.s_[half:])):
+                    mask = np.zeros_like(array)
+                    mask[part] = 1
+                    pipeline._save_like(mask, crop, out_dir / f'liver_segment_{n}.nii.gz')
+
+            with mock.patch.object(pipeline, 'run_task', fake_task):
+                volumes = pipeline.add_segment_masks(job, tmp / 'ct.zip', [{'lesion_no': 1}])
+            self.assertEqual(tasks, ['liver_segments'])  # no other model ran
+            self.assertEqual(sorted(volumes), ['II', 'VII'])
+            seg = hd.seg.segread(job / 'segmentation.dcm')
+            self.assertEqual([s.SegmentLabel for s in seg.SegmentSequence],
+                             ['Liver', 'Lesion 1', 'Couinaud II', 'Couinaud VII'])
+            self.assertFalse((job / 'masks_work').exists())
 
     def test_two_scans_in_one_series_are_split_by_acquisition(self):
         # like HCC_002: arterial and portal phase in one series, each slice position twice

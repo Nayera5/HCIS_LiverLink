@@ -464,6 +464,33 @@
 }
 
 /* AI segmentation legend (workstation side panel) */
-.dv-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12px; color: var(--dv-text); }
-.dv-legend li { display: flex; align-items: center; gap: 8px; }
-.dv-legend__swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+/* AI tab: colour legend grouped by kind (liver, Couinaud segments, lesions); each row can be shown or hidden. */
+.dv-legend { display: grid; gap: 8px; font-size: 12px; color: var(--dv-text); }
+.dv-legend.is-disabled { opacity: 0.55; }
+.dv-legend ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.dv-legend__items { padding-left: 14px !important; border-left: 1px solid var(--dv-border); margin-left: 6px !important; }
+.dv-legend__head { font-weight: 600; }
+.dv-legend__count { font-weight: 400; color: var(--dv-subtle); }
+.dv-legend li .dv-check { padding: 2px 4px; border-radius: 4px; }
+.dv-legend li .dv-check:hover { background: var(--dv-hover); }
+.dv-legend__swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25); }
+.dv-legend__name { flex: none; }
+.dv-legend__meta { margin-left: auto; color: var(--dv-subtle); font-variant-numeric: tabular-nums; text-align: right; }
+/* AI run state and results. */
+.dv-status { padding: 0 6px; border-radius: 999px; font-size: 11px; background: var(--dv-accent-soft); color: var(--dv-accent); }
+.dv-status--completed, .dv-status--accepted { background: rgba(80, 200, 120, 0.15); color: #7ee2a0; }
+.dv-status--edited { background: rgba(45, 212, 191, 0.15); color: #5eead4; }
+.dv-status--pending { background: rgba(242, 184, 75, 0.15); color: var(--dv-warn); }
+.dv-status--failed, .dv-status--rejected { background: rgba(255, 143, 143, 0.15); color: var(--dv-danger); }
+.dv-note--warn { color: var(--dv-warn); }
+.dv-note--busy { display: flex; align-items: center; gap: 8px; color: var(--dv-text); }
+.dv-spinner {
+  width: 12px; height: 12px; flex: none; border-radius: 50%;
+  border: 2px solid var(--dv-border-strong); border-top-color: var(--dv-accent); animation: dv-spin 0.9s linear infinite;
+}
+@keyframes dv-spin { to { transform: rotate(360deg); } }
+.dv-review .ai-facts { display: grid; gap: 6px; margin: 0; font-size: 12px; }
+.dv-review .ai-facts div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; }
+.dv-review .ai-facts dt { color: var(--dv-subtle); font-size: 12px; }
+.dv-review .ai-facts dd { margin: 0; color: var(--dv-text); }
+.dv-review > .dv-review { margin-top: 0; }

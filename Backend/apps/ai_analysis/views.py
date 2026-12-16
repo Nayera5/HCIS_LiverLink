@@ -5,6 +5,7 @@ AI image analysis API (module 9), mounted at /api/ai/.
     POST studies/<study_id>/analyses/      run the AI on one series {series_instance_uid, acquisition_number?}
     GET  analyses/<pk>/                    one analysis with its lesions
     POST analyses/<pk>/refresh/            check the AI job once more (after a server restart)
+    POST analyses/<pk>/segment-masks/      add the Couinaud segment masks to an older run's SEG (segments model only)
     POST analyses/<pk>/review/             accept, edit or reject {decision, confirmed_liver_volume_ml?, lesions?, note?}
     GET  analyses/<pk>/segmentation/       the DICOM SEG file for the viewer
     GET  analyses/<pk>/labelmap/           the same segmentation as label images per CT slice (viewer overlay)
@@ -119,6 +120,25 @@ class RefreshView(APIView):
         except client.AIServiceError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(AIAnalysisSerializer(analysis).data)
+
+
+class SegmentMasksView(APIView):
+    """Add the Couinaud segment masks to the segmentation of a run made before they were saved (no new analysis)."""
+    permission_classes = [IsAuthenticated, HasCapability('imaging.manage')]
+
+    def post(self, request, pk):
+        analysis = analysis_for_request(request, pk)
+        try:
+            with transaction.atomic():
+                services.request_segment_masks(analysis)
+                audit(request, A.UPDATE, ENTITY, entity_id=analysis.pk, patient=analysis.study.patient,
+                      changes={'segment_masks': 'requested'})
+        except services.AnalysisError as exc:
+            return bad_request(exc)
+        except client.AIServiceError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        analysis.refresh_from_db()
+        return Response(AIAnalysisSerializer(analysis).data, status=status.HTTP_202_ACCEPTED)
 
 
 class ReviewView(APIView):

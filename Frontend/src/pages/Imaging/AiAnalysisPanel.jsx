@@ -22,6 +22,7 @@ import TextField from '../../components/ui/TextField'
 import { useApi } from '../../hooks/useApi'
 import { ChevronDownIcon, ScanIcon } from '../../components/ui/icons'
 import { formatDateTime } from '../../utils/format'
+import { couinaudVolumes } from '../../viewer/aiOverlay'
 import { viewerPath } from './dicomStudies'
 import './Imaging.css'
 
@@ -217,6 +218,13 @@ function AnalysisCard({ analysis, manage, signed, busy, act, defaultOpen = false
           {analysis.warnings.map((w) => <Alert key={w} variant="warning">{w}</Alert>)}
           {analysis.review_note && <p className="ai-muted">Review note: {analysis.review_note}</p>}
           <LesionTable lesions={analysis.lesions} />
+          <SegmentVolumes volumes={analysis.segment_volumes_ml} />
+          {['queued', 'running'].includes(analysis.segment_masks?.status) && (
+            <p className="ai-muted">Making the Couinaud segment masks for the viewer (segments model only, a few minutes)…</p>
+          )}
+          {analysis.segment_masks?.status === 'failed' && (
+            <Alert variant="error">Segment masks: {analysis.segment_masks.error || 'could not be made.'}</Alert>
+          )}
           <div className="ai-row">
             {analysis.segmentation_url && (
               <>
@@ -238,7 +246,7 @@ function AnalysisCard({ analysis, manage, signed, busy, act, defaultOpen = false
           )}
           {analysis.analysis_type === 'donor_volumetry' && (
             reviewed && analysis.review_status !== 'rejected'
-              ? <DonorVolumetry key={analysis.reviewed_at} analysis={analysis} manage={manage} />
+              ? <DonorVolumetry key={analysis.reviewed_at} analysis={analysis} manage={manage} segmentTable={false} />
               : <p className="ai-muted">Donor volumetry: review the AI result first, then confirm the graft split.</p>
           )}
         </>
@@ -254,8 +262,9 @@ const graftLabel = (value) => GRAFT_TYPES.find((t) => t.value === value)?.label 
 /**
  * Donor graft / remnant split. The AI's Couinaud segment volumes give a proposal per graft type; the radiologist
  * can change it and confirms. Remounted (key) after each review, because the confirmed liver volume may change.
+ * Also shown in the viewer's AI tab, which lists the segment volumes in its legend (`segmentTable` false).
  */
-function DonorVolumetry({ analysis, manage }) {
+export function DonorVolumetry({ analysis, manage, segmentTable = true }) {
   const loader = useCallback(() => getVolumetry(analysis.analysis_id), [analysis.analysis_id])
   const { data, error, reload } = useApi(loader)
   const [form, setForm] = useState(null)
@@ -315,7 +324,7 @@ function DonorVolumetry({ analysis, manage }) {
         <Alert variant="warning">The AI review changed after this split was confirmed. Confirm it again: until then the
           CDSS does not use it.</Alert>
       )}
-      {segments.length > 0 ? (
+      {segments.length > 0 ? segmentTable && (
         <div className="table-wrap">
           <table className="data-table">
             <thead><tr><th scope="col">Segment</th>{segments.map(([name]) => <th key={name} scope="col">{name}</th>)}</tr></thead>
@@ -358,6 +367,33 @@ function DonorVolumetry({ analysis, manage }) {
           </div>
         </>
       )}
+    </div>
+  )
+}
+
+/**
+ * The AI's volume of each Couinaud segment (I–VIII), in the same colours as the viewer overlay, with each segment's
+ * share of the total. Shown for every completed run that has them, reviewed or not.
+ */
+export function SegmentVolumes({ volumes }) {
+  const rows = couinaudVolumes(volumes)
+  if (!rows.length) return null
+  const total = rows.reduce((sum, r) => sum + r.ml, 0)
+  return (
+    <div className="table-wrap">
+      <table className="data-table ai-segments">
+        <thead><tr><th scope="col">Couinaud segment</th><th scope="col">AI volume</th><th scope="col">Share</th></tr></thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.name}>
+              <td><span className="ai-swatch" style={{ background: r.color }} aria-hidden="true" />Segment {r.name}</td>
+              <td>{r.ml.toFixed(1)} mL</td>
+              <td>{r.percent.toFixed(1)} %</td>
+            </tr>
+          ))}
+          <tr className="ai-segments__total"><td>All segments</td><td>{total.toFixed(1)} mL</td><td>100 %</td></tr>
+        </tbody>
+      </table>
     </div>
   )
 }

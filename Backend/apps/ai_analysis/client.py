@@ -54,6 +54,17 @@ def submit(zip_path, series_uid='', acquisition_number=''):
     return _json(answer)
 
 
+def add_segment_masks(job_id, zip_path):
+    """Ask for the Couinaud segment masks of a finished job (only the segments model runs; the series' DICOM .zip
+    is sent again). Its state is then in get_job(job_id)['masks']."""
+    boundary = uuid.uuid4().hex
+    with open(zip_path, 'rb') as f:
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="series.zip"\r\n'
+                'Content-Type: application/zip\r\n\r\n'.encode() + f.read() + f'\r\n--{boundary}--\r\n'.encode())
+    return _json(_call('POST', f'/jobs/{job_id}/segment-masks', body, f'multipart/form-data; boundary={boundary}',
+                       timeout=300))
+
+
 def get_job(job_id):
     """The job: {'status': queued|running|completed|failed, 'step', 'result', 'error', ...}."""
     return _json(_call('GET', f'/jobs/{job_id}'))

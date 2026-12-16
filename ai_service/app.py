@@ -10,6 +10,8 @@ Docs:  http://127.0.0.1:8100/docs   (try every endpoint from the browser)
     GET  /jobs/{id}/preview.png     slice with the most tumor: liver green, lesions red
     GET  /jobs/{id}/files/{name}    segmentation.dcm (DICOM SEG, DICOM input only), liver.nii.gz,
                                     lesions.nii.gz, ct.nii.gz, result.json
+    POST /jobs/{id}/segment-masks   add the Couinaud segment masks to a finished job's DICOM SEG (the series'
+                                    DICOM .zip again); only the segments model runs. Its state: job['masks']
     GET  /health                    device, queue length
 
 Jobs run one at a time in a background thread, so an upload returns at once. Each job has a folder
@@ -82,9 +84,38 @@ def _get_job(job_id):
 
 # --------------------------------------------------------------------------- worker
 
+def _masks_work(job_id):
+    """A segment-masks request (POST /jobs/{id}/segment-masks): the job itself stays completed meanwhile."""
+    job = _get_job(job_id)
+    job_dir = DATA_DIR / job_id
+    masks = dict(job['masks'], status='running', step='starting', started_at=_now())
+    _update(job_id, masks=masks)
+    try:
+        volumes = pipeline.add_segment_masks(
+            job_dir, job_dir / 'masks_input.zip', (job['result'] or {}).get('lesions', []),
+            series_uid=job['series_uid'] or None, acquisition_number=job.get('acquisition_number') or None,
+            on_step=lambda step: _update(job_id, masks=dict(masks, step=step)))
+        result = dict(job['result'], segment_volumes_ml=volumes)
+        (job_dir / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        _update(job_id, result=result, masks=dict(masks, status='completed', step='done', finished_at=_now()))
+    except pipeline.PipelineError as exc:
+        _update(job_id, masks=dict(masks, status='failed', finished_at=_now(), error=str(exc)))
+    except Exception:
+        _update(job_id, masks=dict(masks, status='failed', finished_at=_now(), error=traceback.format_exc(limit=5)))
+    finally:
+        (job_dir / 'masks_input.zip').unlink(missing_ok=True)
+
+
 def _worker():
     while True:
-        job_id = work_queue.get()
+        item = work_queue.get()
+        if isinstance(item, tuple):  # ('masks', job_id)
+            try:
+                _masks_work(item[1])
+            finally:
+                work_queue.task_done()
+            continue
+        job_id = item
         job = _update(job_id, status='running', step='starting', started_at=_now())
         job_dir = DATA_DIR / job_id
         try:
@@ -111,6 +142,8 @@ def _load_jobs_and_start_worker():
         job = json.loads(path.read_text(encoding='utf-8'))
         if job['status'] == 'running':  # the service stopped in the middle of this job
             job.update(status='failed', error='The AI service restarted while this job was running.')
+        if (job.get('masks') or {}).get('status') in ('queued', 'running'):
+            job['masks'].update(status='failed', error='The AI service restarted: ask for the segment masks again.')
         jobs[job['job_id']] = job
         _save(job)
     for job in sorted(jobs.values(), key=lambda j: j['created_at']):
@@ -168,6 +201,34 @@ def create_job(file: UploadFile = File(..., description='.zip of DICOM files, .n
         jobs[job_id] = job
         _save(job)
     work_queue.put(job_id)
+    return {'job_id': job_id, 'status': 'queued', 'jobs_ahead': work_queue.qsize() - 1}
+
+
+@app.post('/jobs/{job_id}/segment-masks', status_code=202, dependencies=[Depends(check_key)])
+def add_segment_masks(job_id: str, file: UploadFile = File(..., description='.zip of the DICOM files of the series')):
+    """Add the Couinaud segment masks to the DICOM SEG of a finished job (only the segments model runs)."""
+    job = _get_job(job_id)
+    job_dir = DATA_DIR / job_id
+    if job['status'] != 'completed':
+        raise HTTPException(status_code=409, detail=f'The job is {job["status"]}.')
+    if not (job_dir / 'liver.nii.gz').exists():
+        raise HTTPException(status_code=409, detail='The masks of this job are no longer stored.')
+    if (job.get('masks') or {}).get('status') in ('queued', 'running'):
+        raise HTTPException(status_code=409, detail='The segment masks of this job are already being made.')
+    if not (file.filename or '').lower().endswith('.zip'):
+        raise HTTPException(status_code=400, detail='Send a .zip of the DICOM files of the series.')
+    size = 0
+    with open(job_dir / 'masks_input.zip', 'wb') as out:
+        while chunk := file.file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                out.close()
+                (job_dir / 'masks_input.zip').unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail='The file is too large.')
+            out.write(chunk)
+    _update(job_id, masks={'status': 'queued', 'step': 'waiting', 'requested_at': _now(), 'started_at': None,
+                           'finished_at': None, 'error': None})
+    work_queue.put(('masks', job_id))
     return {'job_id': job_id, 'status': 'queued', 'jobs_ahead': work_queue.qsize() - 1}
 
 

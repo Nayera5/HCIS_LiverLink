@@ -906,7 +906,8 @@ class DicomStudyDetailView(APIView):
                 "modality": study.modality,
                 "imaging_order": study.imaging_order_id,
                 "created_at": study.created_at,
-                "patient": {"id": patient.pk, "full_name": patient.full_name, "mrn": patient.mrn} if patient else None,
+                "patient": {"id": patient.pk, "full_name": patient.full_name, "mrn": patient.mrn,
+                            "category": patient.category} if patient else None,
             },
             "series": rows,
         })

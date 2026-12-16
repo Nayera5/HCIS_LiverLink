@@ -24,6 +24,14 @@ export function refreshAnalysis(id) {
 }
 
 /**
+ * Add the Couinaud segment masks to the segmentation of a run made before they were saved: only the AI's segments
+ * model runs (a few minutes); the measurements and the review stay. Progress: the analysis' segment_masks.status.
+ */
+export function addSegmentMasks(id) {
+  return authRequest(`/ai/analyses/${id}/segment-masks/`, { method: 'POST' })
+}
+
+/**
  * data: { decision: 'accepted' | 'edited' | 'rejected', note?, confirmed_liver_volume_ml?,
  *         lesions?: [{ lesion_id, review_status: 'edited' | 'rejected', confirmed_diameter_mm? }],
  *         classifications?: [{ lesion_id, lirads_category }] }

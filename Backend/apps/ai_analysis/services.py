@@ -174,7 +174,7 @@ def _apply_job(analysis, job):
 def labelmap(analysis):
     """
     The AI segmentation for the viewer overlay, read from the stored DICOM SEG (see seg_labelmap).
-    Labels: 1 = liver, n + 1 = lesion n (a lesion is written over the liver).
+    Labels: 1 = liver, n + 1 = lesion n, then the Couinaud segments ("Couinaud I" ... "Couinaud VIII", newer runs).
     """
     if not analysis.seg_file:
         raise AnalysisError('This analysis has no segmentation (not finished, or the input was not DICOM).')
@@ -207,12 +207,28 @@ def uploaded_seg_labelmap(instance):
     return seg_labelmap(seg, instance.study, series_uid)
 
 
+def segment_kind(label):
+    """What a SEG segment shows, from its label: 'liver', 'couinaud', 'lesion' or 'other' (e.g. a dataset's SEG)."""
+    text = label.strip().lower()
+    if text == 'liver':
+        return 'liver'
+    if text.startswith('couinaud'):
+        return 'couinaud'
+    if text.startswith(('lesion', 'tumor', 'tumour')):
+        return 'lesion'
+    return 'other'
+
+
+# Drawing order where segments overlap: the liver below, its Couinaud segments over it, lesions on top.
+KIND_LAYER = {'liver': 0, 'couinaud': 1, 'other': 1, 'lesion': 2}
+
+
 def seg_labelmap(seg, study, series_instance_uid):
     """
     A DICOM SEG as label images for the viewer overlay: one label image per CT slice that holds any label, keyed by
-    our DicomInstance id (the SEG frames name their CT slice by SOPInstanceUID). Where segments overlap, the higher
-    segment number is shown.
-    {rows, columns, segments: [{value, label}], slices: [{instance_id, data}]}, data = base64 of the
+    our DicomInstance id (the SEG frames name their CT slice by SOPInstanceUID). Where segments overlap, the upper
+    layer is shown (liver < Couinaud segment < lesion; within a layer the higher segment number).
+    {rows, columns, segments: [{value, label, kind}], slices: [{instance_id, data}]}, data = base64 of the
     zlib-compressed uint8 label image (rows × columns, row by row).
     """
     frames = seg.pixel_array
@@ -239,13 +255,16 @@ def seg_labelmap(seg, study, series_instance_uid):
     if not placed:
         raise AnalysisError('The segmentation does not refer to any stored image of this series.')
 
+    segments = [{'value': int(s.SegmentNumber), 'label': str(s.SegmentLabel), 'kind': segment_kind(str(s.SegmentLabel))}
+                for s in seg.SegmentSequence]
+    layer_of = {s['value']: KIND_LAYER[s['kind']] for s in segments}
     images = {}
-    for number, instance_id, frame in sorted(placed, key=lambda item: item[0]):  # liver first, lesions over it
+    for number, instance_id, frame in sorted(placed, key=lambda item: (layer_of.get(item[0], 1), item[0])):
         image = images.setdefault(instance_id, np.zeros((rows, columns), np.uint8))
         image[frame > 0] = number
     return {
         'rows': rows, 'columns': columns,
-        'segments': [{'value': int(s.SegmentNumber), 'label': str(s.SegmentLabel)} for s in seg.SegmentSequence],
+        'segments': segments,
         'slices': [{'instance_id': pk, 'data': base64.b64encode(zlib.compress(image.tobytes(), 6)).decode('ascii')}
                    for pk, image in images.items()],
     }
@@ -277,6 +296,87 @@ def save_result(analysis, result, seg_bytes):
     analysis.finished_at = timezone.now()
     analysis.save()
     cdss_hooks.imaging_changed(analysis.study.patient_id)   # "waiting for review" alert
+
+
+# --------------------------------------------------------------------------- segment masks of an older run
+
+MASKS_KEY = 'segment_masks_update'   # in ai_result: state of the request, for the viewer
+
+
+def masks_state(analysis):
+    """{'status': queued|running|completed|failed, 'error', 'requested_at', 'finished_at'} or None."""
+    return (analysis.ai_result or {}).get(MASKS_KEY)
+
+
+def _set_masks_state(analysis_id, **state):
+    analysis = AIAnalysis.objects.get(pk=analysis_id)
+    result = dict(analysis.ai_result or {})
+    result[MASKS_KEY] = {**(result.get(MASKS_KEY) or {}), **state}
+    analysis.ai_result = result
+    analysis.save(update_fields=['ai_result'])
+    return analysis
+
+
+def request_segment_masks(analysis):
+    """
+    Add the Couinaud segment masks to the DICOM SEG of a finished run that was made before they were saved: only
+    the AI's segments model runs (minutes, not the whole analysis). The liver, the lesions, their measurements and
+    the review do not change; the new SEG file replaces the old one when it is ready (add_segment_masks).
+    """
+    if analysis.status != S.COMPLETED or not analysis.ai_job_id or not analysis.seg_file:
+        raise AnalysisError('Only a finished AI analysis of DICOM images can get segment masks.')
+    if (masks_state(analysis) or {}).get('status') in ('queued', 'running'):
+        # Still busy on the AI service? (The thread here may have stopped with a server restart.)
+        if (client.get_job(analysis.ai_job_id).get('masks') or {}).get('status') in ('queued', 'running'):
+            raise AnalysisError('The segment masks of this analysis are already being made.')
+    _set_masks_state(analysis.pk, status='queued', error='', requested_at=timezone.now().isoformat(),
+                     finished_at=None)
+    if settings.AI_ANALYSIS_ASYNC:
+        transaction.on_commit(lambda: threading.Thread(
+            target=_masks_in_background, args=(analysis.pk,), daemon=True, name=f'ai-masks-{analysis.pk}').start())
+    else:
+        transaction.on_commit(lambda: add_segment_masks(analysis.pk))
+
+
+def _masks_in_background(analysis_id):
+    try:
+        add_segment_masks(analysis_id)
+    except Exception as exc:
+        logger.exception('Segment masks of AI analysis %s failed', analysis_id)
+        _set_masks_state(analysis_id, status='failed', error=f'Unexpected error: {type(exc).__name__}: {exc}'[:2000],
+                         finished_at=timezone.now().isoformat())
+    finally:
+        close_old_connections()
+
+
+def add_segment_masks(analysis_id):
+    """Send the series again, wait for the AI service, then store its new DICOM SEG (with the segments)."""
+    analysis = AIAnalysis.objects.get(pk=analysis_id)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / 'series.zip'
+            _zip_series(analysis, zip_path)
+            client.add_segment_masks(analysis.ai_job_id, zip_path)
+        _set_masks_state(analysis_id, status='running')
+        deadline = time.monotonic() + settings.AI_JOB_TIMEOUT_MINUTES * 60
+        while True:
+            masks = client.get_job(analysis.ai_job_id).get('masks') or {}
+            if masks.get('status') in ('completed', 'failed'):
+                break
+            if time.monotonic() > deadline:
+                raise client.AIServiceError(f'No result after {settings.AI_JOB_TIMEOUT_MINUTES} minutes.')
+            time.sleep(settings.AI_POLL_SECONDS)
+        if masks['status'] == 'failed':
+            raise client.AIServiceError(masks.get('error') or 'The AI service could not make the segment masks.')
+        seg_bytes = client.download(analysis.ai_job_id, 'segmentation.dcm')
+    except client.AIServiceError as exc:
+        _set_masks_state(analysis_id, status='failed', error=str(exc)[:2000], finished_at=timezone.now().isoformat())
+        return
+    analysis = _set_masks_state(analysis_id, status='completed', error='', finished_at=timezone.now().isoformat())
+    # The old file is kept in storage; the analysis now points to the new one.
+    analysis.seg_series_uid = str(pydicom.dcmread(BytesIO(seg_bytes), stop_before_pixels=True).SeriesInstanceUID)
+    analysis.seg_file.save('seg.dcm', ContentFile(seg_bytes), save=False)
+    analysis.save(update_fields=['seg_file', 'seg_series_uid'])
 
 
 # --------------------------------------------------------------------------- review

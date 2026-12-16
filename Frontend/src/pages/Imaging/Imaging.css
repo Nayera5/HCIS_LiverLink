@@ -153,3 +153,7 @@
 @media (max-width: 640px) {
   .ai-run { grid-template-columns: 1fr; }
 }
+
+/* Couinaud segment volumes: a colour swatch per segment (the viewer overlay's colours). */
+.ai-swatch { display: inline-block; width: 11px; height: 11px; margin-right: 8px; border-radius: 3px; vertical-align: -1px; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15); }
+.ai-segments__total td { font-weight: 600; }
